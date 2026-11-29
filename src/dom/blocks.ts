@@ -1,3 +1,5 @@
+import { GITHUB_CODE_COMMENT, isGitHubCodeComment, isGitHubCodeRow } from './github-code';
+
 /** A control the reader types into. The text in one is the reader's own, never page copy. */
 const FIELD_SELECTORS = [
   'textarea',
@@ -909,6 +911,14 @@ function* visitBlock(
   repeatedCells: ReadonlySet<string>,
 ): Generator<Element> {
   if (probe.excluded(element) || isAriaHiddenLeaf(element)) return;
+
+  // GitHub renders its read-only file view as divs, with syntax-highlighted comment spans.
+  if (isGitHubCodeRow(element)) {
+    for (const comment of element.querySelectorAll(GITHUB_CODE_COMMENT)) {
+      if (isGitHubCodeComment(comment) && hasTranslatableTextIn(comment, probe)) yield comment;
+    }
+    return;
+  }
 
   // A repeated row's cell holds a value: a handle, a language tag, a count, a stat line.
   // Sending it to the model spends a completion to hand it back, and a translated value in
