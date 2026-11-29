@@ -97,9 +97,9 @@ function needsOriginalSpace(left: string, right: string): boolean {
   return /\p{L}|\p{N}/u.test(end) && /\p{L}|\p{N}/u.test(start);
 }
 
-export function buildSegment(block: Element): SegmentModel | null {
+export function buildSegment(block: Element, githubCodeCommentsOnly = true): SegmentModel | null {
   if (isOwnUi(block)) return null;
-  if (isGitHubCodeComment(block)) return buildCodeComment(block);
+  if (githubCodeCommentsOnly && isGitHubCodeComment(block)) return buildCodeComment(block);
   let nextId = 0;
   const frozen = isDataRowCell(block);
   // X bodies (guest and logged-in) put paragraph breaks in the text nodes themselves:

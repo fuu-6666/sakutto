@@ -837,18 +837,21 @@ type WalkContext = 'flow' | 'item' | 'row';
  * They are ranked later, not dropped: on a model card, an issue or a dashboard the
  * sidebar is often the only prose a reader wants.
  */
-export function* eachTranslatableBlock(root: ParentNode): Generator<Element> {
+export function* eachTranslatableBlock(
+  root: ParentNode,
+  githubCodeCommentsOnly = true,
+): Generator<Element> {
   const start = root instanceof Document ? root.documentElement : root;
   if (!start) return;
   const probe = new VisibilityProbe(start instanceof Element ? start : null);
   const layout = new LayoutProbe();
   const repeatedCells = repeatedCellTexts(start);
   if (start instanceof Element) {
-    yield* visitBlock(start, probe, layout, 'flow', repeatedCells);
+    yield* visitBlock(start, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
     return;
   }
   for (const child of start.children) {
-    yield* visitBlock(child, probe, layout, 'flow', repeatedCells);
+    yield* visitBlock(child, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
   }
 }
 
@@ -909,11 +912,12 @@ function* visitBlock(
   layout: LayoutProbe,
   context: WalkContext,
   repeatedCells: ReadonlySet<string>,
+  githubCodeCommentsOnly: boolean,
 ): Generator<Element> {
   if (probe.excluded(element) || isAriaHiddenLeaf(element)) return;
 
   // GitHub renders its read-only file view as divs, with syntax-highlighted comment spans.
-  if (isGitHubCodeRow(element)) {
+  if (githubCodeCommentsOnly && isGitHubCodeRow(element)) {
     for (const comment of element.querySelectorAll(GITHUB_CODE_COMMENT)) {
       if (isGitHubCodeComment(comment) && hasTranslatableTextIn(comment, probe)) yield comment;
     }
@@ -935,7 +939,7 @@ function* visitBlock(
     // is checked below, and a hidden wrapper hides the blocks inside it, so probing the
     // wrappers too would repeat the same ancestor walk for every level of a component tree.
     for (const child of element.children) {
-      yield* visitBlock(child, probe, layout, 'flow', repeatedCells);
+      yield* visitBlock(child, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
     }
     return;
   }
@@ -986,7 +990,7 @@ function* visitBlock(
 
   const childContext: WalkContext = rows ? 'row' : items ? 'item' : 'flow';
   for (const child of element.children) {
-    yield* visitBlock(child, probe, layout, childContext, repeatedCells);
+    yield* visitBlock(child, probe, layout, childContext, repeatedCells, githubCodeCommentsOnly);
   }
 }
 

@@ -314,6 +314,18 @@
   <section class="panel">
     <h2>{t('siteRulesHeading')}</h2>
     <p class="muted help">{t('optionsSiteLive')}</p>
+    {#if settings}
+      <label class="site-preset">
+        <input
+          type="checkbox"
+          checked={settings.githubCodeCommentsOnly}
+          onchange={(event) => {
+            void updateSettings({ githubCodeCommentsOnly: event.currentTarget.checked });
+          }}
+        />
+        {t('githubCodeCommentsOnly')}
+      </label>
+    {/if}
     {#if siteList.length === 0}
       <p class="muted">{t('noSiteRules')}</p>
     {:else}
@@ -640,6 +652,14 @@
 
   .help {
     margin-bottom: var(--space-3);
+  }
+
+  .site-preset {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+    font-size: 13px;
   }
 
   .engine-card {

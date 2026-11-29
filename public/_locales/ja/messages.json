@@ -842,6 +842,9 @@
   "siteRulesHeading": {
     "message": "サイトごとの翻訳"
   },
+  "githubCodeCommentsOnly": {
+    "message": "GitHubのファイルではコードのコメントだけを翻訳"
+  },
   "siteRuleAsk": {
     "message": "毎回確認"
   },

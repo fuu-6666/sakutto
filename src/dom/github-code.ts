@@ -1,12 +1,15 @@
 const CODE_ROW = 'div.react-file-line[data-testid="code-cell"]';
 export const GITHUB_CODE_COMMENT = 'span.pl-c';
 
-export function isGitHubCodeRow(element: Element): boolean {
-  if (!element.matches(CODE_ROW)) return false;
-  const location = element.ownerDocument.location;
+export function isGitHubFileView(document: Document): boolean {
+  const location = document.location;
   return (
     location?.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/blob\/.+/u.test(location.pathname)
   );
+}
+
+export function isGitHubCodeRow(element: Element): boolean {
+  return element.matches(CODE_ROW) && isGitHubFileView(element.ownerDocument);
 }
 
 export function isGitHubCodeComment(element: Element): boolean {

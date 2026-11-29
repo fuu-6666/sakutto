@@ -4,7 +4,8 @@ import { beforeEach, expect, it } from 'vitest';
 import { listTranslatableBlocks } from '@/dom/blocks';
 import { applyTranslation, paintPlain, restoreSegment } from '@/dom/render';
 import { buildSegment } from '@/dom/segment';
-import { PageSession } from '@/dom/session';
+import { PageSession, preferencesFor } from '@/dom/session';
+import { createDefaultSettings } from '@/shared/settings';
 import { flowLabels } from './support/page-flow';
 
 const file = '/example/repo/blob/main/priming.cfg';
@@ -76,8 +77,11 @@ it('uses the regular page rules outside file-view URLs', () => {
   expect(buildSegment(document.querySelector('#inline-comment')!)?.source).toContain(';');
 });
 
-it('sends only comment prose from file rows to the page translation engine', async () => {
+it('switches an active file between comment-only and regular page translation', async () => {
   const requests: string[] = [];
+  const settings = createDefaultSettings('ja');
+  const rule = { host: 'github.com', auto: 'ask' } as const;
+  const preferences = preferencesFor(settings, rule, rule.host);
   const session = new PageSession(document, {
     engine: {
       async *translate(segments) {
@@ -89,17 +93,7 @@ it('sends only comment prose from file rows to the page translation engine', asy
       },
     },
     labels: flowLabels,
-    preferences: {
-      targetLanguage: 'ja',
-      targetExplicit: true,
-      form: 'polite',
-      display: 'replace',
-      auto: 'ask',
-      host: 'github.com',
-      context: false,
-      tier: 'c8',
-      pace: 'quality',
-    },
+    preferences,
     scheduleFrame: (callback) => callback(),
   });
 
@@ -114,6 +108,25 @@ it('sends only comment prose from file rows to the page translation engine', asy
         '<i1>Regular page copy</i1>',
       ].toSorted(),
     );
+    expect(document.querySelector('#inline')?.textContent).toBe('G90     ; 翻訳結果  ');
+    expect(document.querySelector('#command')?.textContent).toBe('CHIP_PURGE');
+
+    requests.length = 0;
+    session.setPreferences(
+      preferencesFor({ ...settings, githubCodeCommentsOnly: false }, rule, rule.host),
+    );
+    await session.whenIdle();
+    expect(requests).toContain('CHIP_PURGE');
+    expect(requests.some((request) => request.includes('G90'))).toBe(true);
+    expect(document.querySelector('#command')?.textContent).toBe('翻訳結果');
+
+    requests.length = 0;
+    session.setPreferences(preferences);
+    await session.whenIdle();
+    expect(requests).toContain('absolute positioning');
+    expect(
+      requests.some((request) => request.includes('G90') || request.includes('CHIP_PURGE')),
+    ).toBe(false);
     expect(document.querySelector('#inline')?.textContent).toBe('G90     ; 翻訳結果  ');
     expect(document.querySelector('#command')?.textContent).toBe('CHIP_PURGE');
   } finally {
