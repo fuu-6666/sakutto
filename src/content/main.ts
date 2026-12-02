@@ -677,12 +677,15 @@ export function contentMain(): void {
     if (selectionOffersSuppressed) pendingExistingSelectionOffer = true;
     else session.offerExistingSelection();
 
+    let storedRead = 0;
     const applyStored = async (): Promise<void> => {
+      const read = ++storedRead;
       const writeId = captionDisplayWrite;
       const positionWriteId = captionPositionWrite;
       const popupWidthId = popupWidthWrite;
       const mailLanguagesId = mailLanguagesWrite;
       const [nextSettings, nextRule] = await Promise.all([loadSettings(), loadSiteRule(host)]);
+      if (read !== storedRead) return;
       const display =
         writeId === captionDisplayWrite
           ? nextSettings.videoCaptionDisplay

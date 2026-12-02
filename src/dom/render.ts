@@ -934,10 +934,16 @@ function writeFlatWithScripts(
 }
 
 function writeSlots(slots: readonly TextSlot[], value: string): void {
-  const first = slots[0];
-  if (!first) return;
-  first.node.nodeValue = value;
-  for (const slot of slots.slice(1)) slot.node.nodeValue = '';
+  for (const [index, slot] of slots.entries()) {
+    const text = index === 0 ? value : '';
+    if (!slot.commentRange) {
+      slot.node.nodeValue = text;
+      continue;
+    }
+    const [start, end] = slot.commentRange;
+    const singleLine = text.trim().replace(/\s*[\r\n]+\s*/gu, ' ');
+    slot.node.nodeValue = slot.original.slice(0, start) + singleLine + slot.original.slice(end);
+  }
 }
 
 function ensureChild(block: Element, tag: string): HTMLElement {
