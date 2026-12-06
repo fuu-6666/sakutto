@@ -762,8 +762,10 @@ export function contentMain(): void {
     if (selectionOffersSuppressed) pendingExistingSelectionOffer = true;
     else session.offerExistingSelection();
 
+    let storedRead = 0;
     const applyStored = async (): Promise<void> => {
       if (checkInvalidated()) return;
+      const read = ++storedRead;
       const writeId = captionDisplayWrite;
       const positionWriteId = captionPositionWrite;
       const popupWidthId = popupWidthWrite;
@@ -777,6 +779,7 @@ export function contentMain(): void {
         return;
       }
       if (checkInvalidated()) return;
+      if (read !== storedRead) return;
       const display =
         writeId === captionDisplayWrite
           ? nextSettings.videoCaptionDisplay

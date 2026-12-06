@@ -666,6 +666,8 @@ function bilingualChunks(model: SegmentModel, translation: string, lineAligned =
 function rebalanceLines(frame: Frame): void {
   const lineBySlot = slotLines(frame.element);
   for (const gap of frame.gaps) {
+    // A code comment is one line and already has its delimiters in the rendered text.
+    if (gap.some((slot) => slot.commentRange !== undefined)) continue;
     const groups = gapLineGroups(gap, lineBySlot);
     if (groups.length === 0) continue;
 
@@ -1068,7 +1070,16 @@ function writeFlatWithScripts(
 function writeSlots(slots: readonly TextSlot[], value: string): void {
   const target = slots.find((slot) => slot.original.trim().length > 0) ?? slots[0];
   if (!target) return;
-  for (const slot of slots) slot.node.nodeValue = slot === target ? value : '';
+  for (const slot of slots) {
+    const text = slot === target ? value : '';
+    if (!slot.commentRange) {
+      slot.node.nodeValue = text;
+      continue;
+    }
+    const [start, end] = slot.commentRange;
+    const singleLine = text.trim().replace(/\s*[\r\n]+\s*/gu, ' ');
+    slot.node.nodeValue = slot.original.slice(0, start) + singleLine + slot.original.slice(end);
+  }
 }
 
 function ensureChild(block: Element, tag: string): HTMLElement {

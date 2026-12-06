@@ -71,6 +71,7 @@ import {
   isTranslationExcluded,
   isTypedTextSelection,
 } from './blocks';
+import { isGitHubFileView } from './github-code';
 import type { OverlayLabels } from './overlay';
 import { PageOverlay, PAGE_STYLE_ELEMENT_ID } from './overlay';
 import { assessTranslation, stripPlaceholderTokens } from './placeholders';
@@ -192,6 +193,7 @@ export interface SessionPreferences {
   targetExplicit: boolean;
   form: Formality;
   display: 'replace' | 'bilingual';
+  githubCodeCommentsOnly?: boolean;
   /** Percent text size for the hover, selection, and status popups. */
   popupSize?: number;
   /** Selection popup width in em at 100% scale; `0` or missing means automatic width. */
@@ -437,6 +439,7 @@ export function preferencesFor(
     targetExplicit: true,
     form: settings.form,
     display: rule.display ?? settings.display,
+    githubCodeCommentsOnly: settings.githubCodeCommentsOnly,
     popupSize: settings.translationPopupSize,
     popupWidth: settings.translationPopupWidth,
     plainTextLineBreaks: settings.plainTextLineBreaks,
@@ -818,6 +821,18 @@ export class PageSession {
       this.overlay.setPopupWidth(this.prefs.popupWidth ?? TRANSLATION_POPUP_WIDTH_AUTO);
     }
     if (next.auto !== previous.auto && this.active) this.publishState();
+    if (
+      this.active &&
+      (next.githubCodeCommentsOnly ?? true) !== (previous.githubCodeCommentsOnly ?? true) &&
+      isGitHubFileView(this.doc)
+    ) {
+      // The preset changes segment boundaries from code rows to comment spans or back.
+      this.changingReveal(() => {
+        this.restore();
+        void this.translate();
+      });
+      return;
+    }
     const languageChanged =
       next.targetLanguage !== previous.targetLanguage ||
       next.form !== previous.form ||
@@ -1357,6 +1372,8 @@ export class PageSession {
 
   private async scanRoot(): Promise<void> {
     if (this.disposed || !this.active || this.navigating) return;
+    const signal = this.pageController?.signal;
+    const githubCodeCommentsOnly = this.prefs.githubCodeCommentsOnly;
     const roots: ParentNode[] = [];
     for (const document of collectDocuments(this.doc)) {
       roots.push(document);
@@ -1365,14 +1382,14 @@ export class PageSession {
 
     let index = 0;
     for (const root of roots) {
-      for (const block of eachTranslatableBlock(root)) {
+      for (const block of eachTranslatableBlock(root, githubCodeCommentsOnly)) {
         if (this.disposed || !this.active || this.navigating) return;
         this.addBlock(block, index);
         index += 1;
         if (index % SLICE_SIZE === 0) {
           if (this.hasVisibleProse()) this.pump();
           await new Promise((resolve) => setTimeout(resolve, 0));
-          if (this.disposed || !this.active || this.navigating) return;
+          if (this.disposed || !this.active || this.navigating || signal?.aborted) return;
         }
       }
     }
@@ -1404,7 +1421,7 @@ export class PageSession {
   private addBlock(block: Element, index: number): void {
     if (this.liveByBlock.has(block) || this.churningBlocks.has(block)) return;
 
-    const model = buildSegment(block);
+    const model = buildSegment(block, this.prefs.githubCodeCommentsOnly);
     if (model && this.hasOwnedSlotAncestor(block, model)) return;
     if (
       isAlreadyTargetLanguage(
@@ -3546,7 +3563,7 @@ export class PageSession {
   private refreshBlock(block: Element): void {
     const existing = this.liveByBlock.get(block);
     if (!existing) return;
-    const model = buildSegment(block);
+    const model = buildSegment(block, this.prefs.githubCodeCommentsOnly);
     if (existing.state === 'running') {
       if (model && model.source === existing.source) {
         // React can replace the children while the request is in flight, before there is
@@ -3710,7 +3727,7 @@ export class PageSession {
         (node) => node.isConnected && this.expected.get(node) === (node.nodeValue ?? ''),
       );
     if (intact) return false;
-    const rebuilt = buildSegment(block);
+    const rebuilt = buildSegment(block, this.prefs.githubCodeCommentsOnly);
     return rebuilt !== null && rebuilt.source === item.source;
   }
 
