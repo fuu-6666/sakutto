@@ -15,11 +15,14 @@ import {
   scriptPositionOf,
   type ScriptPosition,
 } from './blocks';
+import { isGitHubCodeComment } from './github-code';
 import { shouldPreserveNewlines } from './x-post';
 
 export interface TextSlot {
   node: Text;
   original: string;
+  /** Editable text within one source code comment, excluding delimiters and padding. */
+  commentRange?: readonly [start: number, end: number];
 }
 
 export interface InlineFrame {
@@ -120,8 +123,9 @@ function needsOriginalSpace(left: string, right: string): boolean {
   return /\p{L}|\p{N}/u.test(end) && /\p{L}|\p{N}/u.test(start);
 }
 
-export function buildSegment(block: Element): SegmentModel | null {
+export function buildSegment(block: Element, githubCodeCommentsOnly = true): SegmentModel | null {
   if (isOwnUi(block)) return null;
+  if (githubCodeCommentsOnly && isGitHubCodeComment(block)) return buildCodeComment(block);
   let nextId = 0;
   const frozen = isDataRowCell(block);
   // X bodies (guest and logged-in) put paragraph breaks in the text nodes themselves:
@@ -157,6 +161,50 @@ export function buildSegment(block: Element): SegmentModel | null {
     source,
     placeholder: built.children.length > 0,
     order: built.order,
+  };
+}
+
+const COMMENT_START = /^\s*(?:(?:<!--|\(\*+|\{-+|\/\*+!?|\/{2,}!?|--+|[#;%*]+)\s*)?/u;
+const COMMENT_END = /(?:-->|\*\)|-\}|\*\/)$/u;
+
+function buildCodeComment(block: Element): SegmentModel | null {
+  if (isTranslationExcluded(block)) return null;
+  const walker = block.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const pieces: TextSlot[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const parent = node.parentElement;
+    if (
+      !parent ||
+      isTranslationExcluded(parent) ||
+      isAriaHiddenLeaf(parent) ||
+      isScreenReaderOnly(parent)
+    ) {
+      continue;
+    }
+    pieces.push({ node: node as Text, original: node.nodeValue ?? '' });
+  }
+
+  const comment = pieces.map((piece) => piece.original).join('');
+  const start = comment.match(COMMENT_START)?.[0].length ?? 0;
+  const end = comment.trimEnd().replace(COMMENT_END, '').trimEnd().length;
+  const source = collapseSource(comment.slice(start, end));
+  if (!/\p{L}/u.test(source) || !isKeptInlineText(source)) return null;
+
+  const slots: TextSlot[] = [];
+  let offset = 0;
+  for (const piece of pieces) {
+    const from = Math.max(0, start - offset);
+    const to = Math.min(piece.original.length, end - offset);
+    if (from < to) slots.push({ ...piece, commentRange: [from, to] });
+    offset += piece.original.length;
+  }
+  return {
+    block,
+    gaps: [slots],
+    children: [],
+    source,
+    placeholder: false,
+    order: [...block.childNodes],
   };
 }
 

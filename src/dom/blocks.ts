@@ -1,3 +1,5 @@
+import { GITHUB_CODE_COMMENT, isGitHubCodeComment, isGitHubCodeRow } from './github-code';
+
 /** A control the reader types into. The text in one is the reader's own, never page copy. */
 const FIELD_SELECTORS = [
   'textarea',
@@ -840,18 +842,21 @@ type WalkContext = 'flow' | 'item' | 'row';
  * They are ranked later, not dropped: on a model card, an issue or a dashboard the
  * sidebar is often the only prose a reader wants.
  */
-export function* eachTranslatableBlock(root: ParentNode): Generator<Element> {
+export function* eachTranslatableBlock(
+  root: ParentNode,
+  githubCodeCommentsOnly = true,
+): Generator<Element> {
   const start = root instanceof Document ? root.documentElement : root;
   if (!start) return;
   const probe = new VisibilityProbe(start instanceof Element ? start : null);
   const layout = new LayoutProbe();
   const repeatedCells = repeatedCellTexts(start);
   if (start instanceof Element) {
-    yield* visitBlock(start, probe, layout, 'flow', repeatedCells);
+    yield* visitBlock(start, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
     return;
   }
   for (const child of start.children) {
-    yield* visitBlock(child, probe, layout, 'flow', repeatedCells);
+    yield* visitBlock(child, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
   }
 }
 
@@ -912,8 +917,17 @@ function* visitBlock(
   layout: LayoutProbe,
   context: WalkContext,
   repeatedCells: ReadonlySet<string>,
+  githubCodeCommentsOnly: boolean,
 ): Generator<Element> {
   if (probe.excluded(element) || isAriaHiddenLeaf(element)) return;
+
+  // GitHub renders its read-only file view as divs, with syntax-highlighted comment spans.
+  if (githubCodeCommentsOnly && isGitHubCodeRow(element)) {
+    for (const comment of element.querySelectorAll(GITHUB_CODE_COMMENT)) {
+      if (isGitHubCodeComment(comment) && hasTranslatableTextIn(comment, probe)) yield comment;
+    }
+    return;
+  }
 
   // A repeated row's cell holds a value: a handle, a language tag, a count, a stat line.
   // Sending it to the model spends a completion to hand it back, and a translated value in
@@ -930,7 +944,7 @@ function* visitBlock(
     // is checked below, and a hidden wrapper hides the blocks inside it, so probing the
     // wrappers too would repeat the same ancestor walk for every level of a component tree.
     for (const child of element.children) {
-      yield* visitBlock(child, probe, layout, 'flow', repeatedCells);
+      yield* visitBlock(child, probe, layout, 'flow', repeatedCells, githubCodeCommentsOnly);
     }
     return;
   }
@@ -970,7 +984,14 @@ function* visitBlock(
   // its own, so the container is yielded for its loose text and the walk continues.
   if (items && !rows && ownsText(element)) {
     yield element;
-    yield* visitUnfoldedDescendants(element, probe, layout, 'item', repeatedCells);
+    yield* visitUnfoldedDescendants(
+      element,
+      probe,
+      layout,
+      'item',
+      repeatedCells,
+      githubCodeCommentsOnly,
+    );
     return;
   }
 
@@ -982,7 +1003,7 @@ function* visitBlock(
 
   const childContext: WalkContext = rows ? 'row' : items ? 'item' : 'flow';
   for (const child of element.children) {
-    yield* visitBlock(child, probe, layout, childContext, repeatedCells);
+    yield* visitBlock(child, probe, layout, childContext, repeatedCells, githubCodeCommentsOnly);
   }
 }
 
@@ -999,6 +1020,7 @@ function* visitUnfoldedDescendants(
   layout: LayoutProbe,
   context: WalkContext,
   repeatedCells: ReadonlySet<string>,
+  githubCodeCommentsOnly: boolean,
 ): Generator<Element> {
   // Mirror `buildFrame`: non-block children fold into `parent` when `parent` owns direct
   // text or the child lays out inline. Anything else (including `display: block` spans inside
@@ -1012,10 +1034,17 @@ function* visitUnfoldedDescendants(
       !(child.shadowRoot && child.childNodes.length === 0) &&
       (foldChildren || layout.inline(child));
     if (!folded) {
-      yield* visitBlock(child, probe, layout, context, repeatedCells);
+      yield* visitBlock(child, probe, layout, context, repeatedCells, githubCodeCommentsOnly);
     } else {
       if (probe.skipped(child)) continue;
-      yield* visitUnfoldedDescendants(child, probe, layout, 'flow', repeatedCells);
+      yield* visitUnfoldedDescendants(
+        child,
+        probe,
+        layout,
+        'flow',
+        repeatedCells,
+        githubCodeCommentsOnly,
+      );
     }
   }
 }
