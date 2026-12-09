@@ -2,9 +2,10 @@
 // @vitest-environment-options {"url":"https://github.com/example/repo/blob/main/priming.cfg"}
 import { beforeEach, expect, it } from 'vitest';
 import { listTranslatableBlocks } from '@/dom/blocks';
+import { uiShadow } from '@/dom/overlay';
 import { applyTranslation, paintPlain, restoreSegment } from '@/dom/render';
 import { buildSegment } from '@/dom/segment';
-import { PageSession, preferencesFor } from '@/dom/session';
+import { capturePageSelection, PageSession, preferencesFor } from '@/dom/session';
 import { createDefaultSettings } from '@/shared/settings';
 import { flowLabels } from './support/page-flow';
 
@@ -504,7 +505,60 @@ it('keeps commented-out block headers ending in a colon intact', () => {
   }
 });
 
-it('skips an ambiguous comment without counting a translation failure', async () => {
+it('offers the readonly viewer selection but waits for a click before translating it', async () => {
+  document.body.innerHTML = `
+    <textarea aria-readonly="true" id="read-only-cursor-text-area"># SECTION
+# SCREEN
+mode = test</textarea>
+    <div id="LC2" class="react-file-line" data-testid="code-cell" inert><span class="pl-c"># <span>SCREEN</span></span></div>
+  `;
+  const area = document.querySelector('textarea')!;
+  const requests: string[] = [];
+  const session = recordingSession(requests);
+  try {
+    area.focus();
+    area.setSelectionRange(12, 18);
+    session.offerExistingSelection();
+    await session.whenIdle();
+    const icon = document.querySelector<HTMLElement>('sakutto-select')!;
+    expect(icon.hidden).toBe(false);
+    expect(requests).toEqual([]);
+    expect(capturePageSelection(document)?.text).toBe('SCREEN');
+    uiShadow(icon)!.querySelector('button')!.click();
+    await session.whenIdle();
+    expect(requests).toEqual(['SCREEN']);
+    expect(document.getElementById('LC2')?.textContent).toBe('# SCREEN');
+    expect(area.value).toBe('# SECTION\n# SCREEN\nmode = test');
+  } finally {
+    session.dispose();
+  }
+});
+
+it('requires a recognized GitHub file, readonly cursor field and matching code row', () => {
+  document.body.innerHTML = `
+    <textarea id="read-only-cursor-text-area"># SCREEN</textarea>
+    <div id="LC1" class="react-file-line react-code-text"># SCREEN</div>
+  `;
+  const area = document.querySelector('textarea')!;
+  area.focus();
+  area.setSelectionRange(2, 8);
+  expect(capturePageSelection(document)).toBeNull();
+  area.setAttribute('aria-readonly', 'false');
+  expect(capturePageSelection(document)).toBeNull();
+  area.removeAttribute('aria-readonly');
+  area.readOnly = true;
+  expect(capturePageSelection(document)?.text).toBe('SCREEN');
+  history.replaceState(null, '', '/example/repo/issues/1');
+  expect(capturePageSelection(document)).toBeNull();
+  history.replaceState(null, '', file);
+  area.id = 'draft';
+  expect(capturePageSelection(document)).toBeNull();
+  area.id = 'read-only-cursor-text-area';
+  document.getElementById('LC1')!.remove();
+  expect(capturePageSelection(document)).toBeNull();
+});
+
+it('leaves an ambiguous comment available for explicit selection without counting a failure', async () => {
   document.body.innerHTML = `
     <div class="react-file-line" data-testid="code-cell"><span class="pl-c"># Enable heating</span></div>
     <div class="react-file-line" data-testid="code-cell"><span class="pl-c" id="ambiguous"># Standby</span></div>
@@ -512,13 +566,24 @@ it('skips an ambiguous comment without counting a translation failure', async ()
   const requests: string[] = [];
   const session = recordingSession(requests);
   const comment = document.getElementById('ambiguous')!;
+  const selection = window.getSelection()!;
   try {
     await session.translate();
     await session.whenIdle();
     expect(requests).toEqual(['# Enable heating']);
     expect(session.state()).toMatchObject({ pending: 0, skipped: 0 });
+    const range = document.createRange();
+    range.selectNodeContents(comment);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const snapshot = capturePageSelection(document)!;
+    expect(snapshot.text).toBe('# Standby');
+    session.translateSelection(snapshot.text, snapshot.rect);
+    await session.whenIdle();
+    expect(requests).toEqual(['# Enable heating', '# Standby']);
     expect(comment.textContent).toBe('# Standby');
   } finally {
+    selection.removeAllRanges();
     session.dispose();
   }
 });

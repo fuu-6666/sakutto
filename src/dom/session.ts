@@ -71,7 +71,12 @@ import {
   isTranslationExcluded,
   isTypedTextSelection,
 } from './blocks';
-import { githubCommentForBlock, isGitHubFileView, previousCodeRow } from './github-code';
+import {
+  githubCommentForBlock,
+  githubFileSelection,
+  isGitHubFileView,
+  previousCodeRow,
+} from './github-code';
 import type { OverlayLabels } from './overlay';
 import { PageOverlay, PAGE_STYLE_ELEMENT_ID } from './overlay';
 import { assessTranslation, stripPlaceholderTokens } from './placeholders';
@@ -369,7 +374,7 @@ export interface BlockPerfEntry {
   writeMs: number | null;
 }
 
-type PageSelection = PageSelectionSnapshot & { range: Range | null };
+type PageSelection = PageSelectionSnapshot & { range: Range | null; manualOnly?: boolean };
 
 /** Capture a document selection now; later awaits must not depend on it still existing. */
 export function capturePageSelection(
@@ -381,6 +386,10 @@ export function capturePageSelection(
 }
 
 function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): PageSelection | null {
+  const fileSelection = githubFileSelection(doc);
+  if (fileSelection && hasTranslatableText(fileSelection.text)) {
+    return { ...fileSelection, range: null, manualOnly: true };
+  }
   for (const current of collectDocuments(doc)) {
     const selection = current.getSelection?.() ?? current.defaultView?.getSelection() ?? null;
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) continue;
@@ -771,8 +780,8 @@ export class PageSession {
         return;
       }
       if (!this.selectionKey?.(event)) return;
-      if (isTypingShortcutTarget(event)) return;
       const selected = this.readSelection();
+      if (!selected?.manualOnly && isTypingShortcutTarget(event)) return;
       if (!selected) return;
       event.preventDefault();
       event.stopPropagation();
@@ -1173,7 +1182,8 @@ export class PageSession {
       this.overlay.moveSelection(selected.rect);
       return;
     }
-    const prefetch = selected.range === null || this.shouldPrefetchRange(selected.range);
+    const prefetch =
+      !selected.manualOnly && (selected.range === null || this.shouldPrefetchRange(selected.range));
     if (
       this.selectionShown ||
       (!prefetch && this.selection && this.selection.plainSource !== source)

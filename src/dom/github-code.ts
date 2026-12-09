@@ -57,6 +57,54 @@ export function isGitHubFileView(document: Document | null): boolean {
   );
 }
 
+/** GitHub puts the selection in a readonly textarea over the highlighted rows.
+ * Its document Range can point at the body, so anchor to the visible copy. */
+export function githubFileSelection(doc: Document): { text: string; rect: DOMRect } | null {
+  const field = doc.activeElement;
+  if (
+    field?.id !== 'read-only-cursor-text-area' ||
+    field.localName !== 'textarea' ||
+    // GitHub's cursor layer uses aria-readonly without the native attribute.
+    (!field.hasAttribute('readonly') && field.getAttribute('aria-readonly') !== 'true') ||
+    !isGitHubFileView(doc)
+  )
+    return null;
+
+  const area = field as HTMLTextAreaElement;
+  const { selectionStart: start, selectionEnd: end } = area;
+  if (start === end) return null;
+  const value = area.value;
+  const selected = value.slice(start, end).trimEnd();
+  const text = selected.trimStart();
+  if (!text) return null;
+
+  const offset = start + selected.length;
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < offset; i++) {
+    if (value[i] === '\n') {
+      line++;
+      lineStart = i + 1;
+    }
+  }
+  const row = doc.getElementById(`LC${line}`);
+  if (!row || !isGitHubCodeRow(row)) return null;
+  const walker = doc.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  let column = offset - lineStart;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const length = node.textContent?.length ?? 0;
+    if (column <= length) {
+      const range = doc.createRange();
+      range.setStart(node, column - 1);
+      range.setEnd(node, column);
+      return { text, rect: range.getBoundingClientRect() };
+    }
+    column -= length;
+  }
+  // The visible comment may already be translated and shorter than its source.
+  return { text, rect: row.getBoundingClientRect() };
+}
+
 /** The caller has already scoped the walk to a GitHub file URL. */
 export function isGitHubCodeRegion(element: Element): boolean {
   return element.matches(CODE_REGION);
