@@ -108,6 +108,7 @@ import {
 import {
   allSlots,
   buildSegment,
+  isCurrentGitHubComment,
   placeholderIds,
   visibleOriginal,
   type SegmentModel,
@@ -3330,6 +3331,17 @@ export class PageSession {
     partial: boolean,
     bilingual: boolean,
   ): void {
+    // A virtualized row can be reclassified without a text mutation while a
+    // translation is queued. Check the original token at the actual write,
+    // including deferred, streaming and bilingual paints.
+    const comment = model.githubComment;
+    if (comment) {
+      if (!this.ownsBlock(item) || item.model !== model) return;
+      if (!isCurrentGitHubComment(model.block, comment)) {
+        this.forgetLive(item, false);
+        return;
+      }
+    }
     if (item.role === 'page' && this.firstDomWriteAt === null) {
       this.firstDomWriteAt = performance.now();
       this.writePerf();

@@ -321,6 +321,72 @@ it('translates a Markdown preview while protecting raw source on the same file U
   ]);
 });
 
+it.each(['cfg', 'ini'])('protects multiword keys and split comment tokens in .%s', async (ext) => {
+  history.replaceState(null, '', `/example/repo/blob/main/file.${ext}`);
+  document.body.innerHTML = `
+    <div class="react-file-line" data-testid="code-cell">  <span class="pl-c">; Window Title: Quiet startup mode</span></div>
+    <div class="react-file-line" data-testid="code-cell"><span class="pl-c"># User Name: Administrator</span></div>
+    <div class="react-file-line" data-testid="code-cell"><span class="pl-c">#</span><span class="pl-c">mode: Quiet startup mode</span></div>
+    <div class="react-file-line" data-testid="code-cell">;<span class="pl-c">User Name: Administrator</span></div>
+    <div class="react-file-line" data-testid="code-cell"><span class="pl-c"># title: Short</span><span class="pl-c"> greeting message</span></div>
+    <div class="react-file-line" data-testid="code-cell">mode: quiet <span class="pl-c">; Keep the panel cool</span></div>
+  `;
+  const rows = [...document.querySelectorAll('.react-file-line')].slice(0, -1);
+  const before = rows.map((row) => row.innerHTML);
+  const requests: string[] = [];
+  const session = recordingSession(requests);
+  try {
+    await session.translate();
+    await session.whenIdle();
+    expect(requests).toEqual(['; Keep the panel cool']);
+    expect(rows.map((row) => row.innerHTML)).toEqual(before);
+  } finally {
+    session.dispose();
+  }
+});
+
+it.each([
+  ['standalone', '', 'replace'],
+  ['inline', 'value = 1 ', 'replace'],
+  ['bilingual', '', 'bilingual'],
+] as const)(
+  'discards a pending %s translation if the token becomes code',
+  async (_, prefix, display) => {
+    history.replaceState(null, '', '/example/repo/blob/main/test.py');
+    document.body.innerHTML = `<div class="react-file-line" data-testid="code-cell">${prefix}<span class="pl-c"># Show the panel</span></div>`;
+    const row = document.querySelector('.react-file-line')!;
+    const token = row.querySelector('span')!;
+    const requests: string[] = [];
+    const rule = { host: 'github.com', auto: 'ask', display } as const;
+    const session = new PageSession(document, {
+      engine: {
+        async *translate(segments) {
+          for (const segment of segments) {
+            requests.push(segment.text);
+            token.className = 'pl-s';
+            yield { id: segment.id, textDelta: '途中の訳', engine: 'plamo' };
+            yield { id: segment.id, final: '翻訳結果', engine: 'plamo' };
+          }
+        },
+      },
+      labels: flowLabels,
+      preferences: preferencesFor(createDefaultSettings('ja'), rule, rule.host),
+      scheduleFrame: (callback) => callback(),
+    });
+    try {
+      await session.translate();
+      await session.whenIdle();
+      expect(requests).toEqual(['# Show the panel']);
+      expect(row.textContent).toBe(prefix + '# Show the panel');
+      expect(row.querySelector('sakutto-line')).toBeNull();
+      expect(document.querySelector('[data-sakutto-pending]')).toBeNull();
+      expect(session.state().pending).toBe(0);
+    } finally {
+      session.dispose();
+    }
+  },
+);
+
 it.each(['cfg', 'ini'])('distinguishes explanatory labels from disabled settings in .%s', (ext) => {
   history.replaceState(null, '', `/example/repo/blob/main/file.${ext}`);
   const comment = document.querySelector('#block-comment')!;
@@ -338,6 +404,9 @@ it.each(['cfg', 'ini'])('distinguishes explanatory labels from disabled settings
     '# RetryLimit: 4',
     '# MODE: Quiet mode',
     '# description: leave room for ventilation',
+    ';;window title: Quiet startup mode',
+    '# User\tName : Local account',
+    '; title[en]: Warm welcome',
     '# note = keep the panel dry',
     '; [spare panel] ; optional section',
   ]) {

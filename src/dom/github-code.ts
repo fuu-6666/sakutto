@@ -17,7 +17,7 @@ const PAGE_PROSE =
 const CODE_LINE_ID = /^LC\d+$/u;
 const CONFIG_FILE = /\.(?:cfg|ini)$/iu;
 const SECTION = /^\[[^\]\r\n]+\]\s*(?:[#;].*)?$/u;
-const ASSIGNMENT = /^[\w.-]+\s*[:=]/u;
+const CONFIG_KEY = /^[\p{L}\p{M}\p{N}_.[\] \t-]+$/u;
 const EXPLANATION =
   /^(?:notes?|tips?|hint|warning|caution|important|todo|fixme|example)\s*:\s*\p{L}[\p{L}\p{M}'’-]*\s+\p{L}/iu;
 export const GITHUB_CODE_COMMENT = 'span.pl-c';
@@ -208,13 +208,21 @@ export function shouldTranslateGitHubComment(comment: Element): boolean {
 /** Preserve commented-out settings and section headers that can be copied and enabled. */
 function isCommentedGitHubConfigLine(block: Element, comment: string): boolean {
   const pathname = block.ownerDocument.location?.pathname ?? '';
-  if (!CONFIG_FILE.test(pathname) || !/^\s*[#;]/u.test(comment)) return false;
-  const row = block.closest(CODE_ROW);
-  if (!(row?.textContent ?? '').trimStart().startsWith(comment.trimStart())) return false;
+  if (!CONFIG_FILE.test(pathname)) return false;
+  const line = block.closest(CODE_ROW)?.textContent?.trim() ?? '';
+  if (!/^[#;]/u.test(line)) return false; // An inline comment after active code.
+  // A split marker or value is not a self-contained comment. Do not translate
+  // fragments independently, even when one of them reads like prose.
+  if (line !== comment) return true;
 
-  const body = comment.trim().slice(1).trimStart();
+  const body = line.replace(/^[#;]+\s*/u, '');
   if (SECTION.test(body)) return true;
-  // Keep ambiguous values (numbers, flags, paths and single tokens) verbatim.
-  // Only a familiar label followed by prose can override the colon rule.
-  return ASSIGNMENT.test(body) && !EXPLANATION.test(body);
+  const separator = body.search(/[:=]/u);
+  if (separator < 1 || EXPLANATION.test(body)) return false;
+  const key = body.slice(0, separator).trimEnd();
+  if (!CONFIG_KEY.test(key)) return false;
+  // A multiword introduction can end with a colon. With a value after it,
+  // even a key containing spaces (e.g. "Window Title") may be a setting.
+  const introduction = body.slice(separator) === ':' && /\s/u.test(key);
+  return !introduction;
 }

@@ -18,6 +18,7 @@ import {
 import {
   githubCommentForBlock,
   shouldTranslateGitHubComment,
+  isGitHubCodeComment,
   isGitHubCodeRegion,
   isGitHubFileView,
   isGitHubPageProse,
@@ -67,6 +68,7 @@ export interface KeptPiece {
 
 export interface SegmentModel {
   block: Element;
+  githubComment?: Element;
   commentRow?: Element;
   gaps: TextSlot[][];
   children: InlineFrame[];
@@ -129,17 +131,29 @@ function needsOriginalSpace(left: string, right: string): boolean {
   return /\p{L}|\p{N}/u.test(end) && /\p{L}|\p{N}/u.test(start);
 }
 
+/** Recheck the original token, not its text: a partial paint may have changed it. */
+export function isCurrentGitHubComment(block: Element, comment: Element): boolean {
+  if (!comment.isConnected || !isGitHubCodeComment(comment) || isTranslationExcluded(comment)) {
+    return false;
+  }
+  if (block === comment) return true;
+  // A whole-row segment may only gain our own bilingual UI, never adjacent code.
+  return (
+    comment.parentElement === block &&
+    [...block.childNodes].every(
+      (node) => node === comment || (node instanceof Element && isOwnUi(node)),
+    )
+  );
+}
+
 export function buildSegment(block: Element, githubCodeCommentsOnly = true): SegmentModel | null {
   if (isOwnUi(block)) return null;
   const protectCode = githubCodeCommentsOnly && isGitHubFileView(block.ownerDocument);
-  let commentRow: Element | undefined;
-  if (protectCode) {
-    const comment = githubCommentForBlock(block);
-    if (comment) {
-      if (isTranslationExcluded(comment) || !shouldTranslateGitHubComment(comment)) return null;
-      commentRow = standaloneCommentRow(comment);
-    } else if (!isGitHubPageProse(block)) return null;
-  }
+  const comment = protectCode ? githubCommentForBlock(block) : null;
+  if (comment) {
+    if (isTranslationExcluded(comment) || !shouldTranslateGitHubComment(comment)) return null;
+  } else if (protectCode && !isGitHubPageProse(block)) return null;
+  const commentRow = comment && standaloneCommentRow(comment);
   let nextId = 0;
   const frozen = isDataRowCell(block);
   // X bodies (guest and logged-in) put paragraph breaks in the text nodes themselves:
@@ -171,6 +185,7 @@ export function buildSegment(block: Element, githubCodeCommentsOnly = true): Seg
 
   return {
     block,
+    ...(comment ? { githubComment: comment } : {}),
     ...(commentRow ? { commentRow } : {}),
     gaps: built.gaps,
     children: built.children,
