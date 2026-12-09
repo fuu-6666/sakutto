@@ -15,6 +15,14 @@ import {
   scriptPositionOf,
   type ScriptPosition,
 } from './blocks';
+import {
+  githubCommentForBlock,
+  shouldTranslateGitHubComment,
+  isGitHubCodeRegion,
+  isGitHubFileView,
+  isGitHubPageProse,
+  standaloneCommentRow,
+} from './github-code';
 import { shouldPreserveNewlines } from './x-post';
 
 export interface TextSlot {
@@ -59,6 +67,7 @@ export interface KeptPiece {
 
 export interface SegmentModel {
   block: Element;
+  commentRow?: Element;
   gaps: TextSlot[][];
   children: InlineFrame[];
   source: string;
@@ -120,8 +129,17 @@ function needsOriginalSpace(left: string, right: string): boolean {
   return /\p{L}|\p{N}/u.test(end) && /\p{L}|\p{N}/u.test(start);
 }
 
-export function buildSegment(block: Element): SegmentModel | null {
+export function buildSegment(block: Element, githubCodeCommentsOnly = true): SegmentModel | null {
   if (isOwnUi(block)) return null;
+  const protectCode = githubCodeCommentsOnly && isGitHubFileView(block.ownerDocument);
+  let commentRow: Element | undefined;
+  if (protectCode) {
+    const comment = githubCommentForBlock(block);
+    if (comment) {
+      if (isTranslationExcluded(comment) || !shouldTranslateGitHubComment(comment)) return null;
+      commentRow = standaloneCommentRow(comment);
+    } else if (!isGitHubPageProse(block)) return null;
+  }
   let nextId = 0;
   const frozen = isDataRowCell(block);
   // X bodies (guest and logged-in) put paragraph breaks in the text nodes themselves:
@@ -138,6 +156,7 @@ export function buildSegment(block: Element): SegmentModel | null {
     frozen,
     block,
     preserveNewlines,
+    protectCode,
   );
   const source = collapseSource(built.source);
   // The empty tag of a piece that is not sent is not text to translate: `(<i1></i1>)` around a
@@ -152,6 +171,7 @@ export function buildSegment(block: Element): SegmentModel | null {
 
   return {
     block,
+    ...(commentRow ? { commentRow } : {}),
     gaps: built.gaps,
     children: built.children,
     source,
@@ -213,6 +233,7 @@ function buildFrame(
   freezeValues = false,
   boundary?: Element,
   preserveNewlines = false,
+  githubCodeCommentsOnly = true,
 ): BuiltFrame {
   // A container that owns text of its own is one segment, and a child that paints as its
   // own box — a flex item is blockified even as a `<span>` — has to fold in as a
@@ -291,6 +312,10 @@ function buildFrame(
     }
 
     if (!(child instanceof Element)) continue;
+    if (githubCodeCommentsOnly && isGitHubCodeRegion(child)) {
+      endRun();
+      continue;
+    }
     // Inline code keeps its place in the sentence but is never sent to the model as prose.
     // It goes in as a placeholder whose frame holds no text slots, so the translation keeps
     // the token where the sentence had it and the element's own text is never rewritten.
@@ -387,7 +412,14 @@ function buildFrame(
       continue;
     }
 
-    const inner = buildFrame(child, allocateId, freezeValues, boundary, preserveNewlines);
+    const inner = buildFrame(
+      child,
+      allocateId,
+      freezeValues,
+      boundary,
+      preserveNewlines,
+      githubCodeCommentsOnly,
+    );
     // Nothing to translate inside: an image, an icon wrapper, an empty anchor.
     if (inner.source.trim().length === 0) {
       leaveOut(child);
