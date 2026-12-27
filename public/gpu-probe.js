@@ -26,7 +26,10 @@
     reply(empty);
     return;
   }
-  const preferences = ['high-performance', 'default', 'low-power'];
+  // Chromium on Windows ignores powerPreference and warns for each hint (crbug 369219127).
+  const preferences = /Windows NT.*Chrome\//u.test(navigator.userAgent)
+    ? ['default', 'default', 'default']
+    : ['high-performance', 'default', 'low-power'];
   const attempts = [];
   const featureNames = (adapter) => {
     const names = [];

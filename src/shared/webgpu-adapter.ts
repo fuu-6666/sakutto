@@ -283,7 +283,13 @@ export async function requestAdapterWithPreferences(
   const overallMs = timeouts.overallMs ?? defaults.overallMs;
   const deadline = Date.now() + overallMs;
 
-  for (const preference of ADAPTER_PREFERENCES) {
+  // Keep in sync with public/gpu-probe.js (crbug 369219127).
+  const windowsChromium =
+    typeof navigator !== 'undefined' && /Windows NT.*Chrome\//u.test(navigator.userAgent);
+  const preferences: readonly RequestAdapterPreference[] = windowsChromium
+    ? ['default', 'default', 'default']
+    : ADAPTER_PREFERENCES;
+  for (const preference of preferences) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       error ??= timeoutMessage(overallMs);

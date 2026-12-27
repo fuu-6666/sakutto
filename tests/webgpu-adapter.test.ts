@@ -54,6 +54,20 @@ function adapter(
 }
 
 describe('WebGPU adapter selection', () => {
+  it('requests the default adapter without power hints on Chromium for Windows', async () => {
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0 Safari/537.36',
+    });
+    try {
+      const requestAdapter = vi.fn(async () => adapter());
+      const result = await requestAdapterWithPreferences({ requestAdapter });
+      expect(result.attempts).toEqual(['default']);
+      expect(requestAdapter).toHaveBeenCalledWith({});
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('asks for high-performance first and keeps a shader-f16 adapter', async () => {
     const amd = adapter();
     const requestAdapter = vi.fn(async (options?: { powerPreference?: string }) => {
