@@ -8209,6 +8209,152 @@ describe('selection offers on a never host and at init', () => {
   });
 });
 
+describe('translated block language', () => {
+  it('marks translated inline text but preserves protected children and restores the original tag', async () => {
+    document.documentElement.lang = 'ko';
+    document.body.innerHTML =
+      '<p><span lang="ko-KR">' +
+      '오늘 날씨가 아주 좋습니다. '.repeat(6) +
+      '</span></p><p>다른 문장입니다. <span translate="no" lang="fr">Paris</span></p>';
+    const span = document.querySelector('span');
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    expect(span?.textContent).toContain('今日は');
+    expect(span?.lang).toBe('ja');
+    expect(document.querySelector('[translate="no"]')?.getAttribute('lang')).toBe('fr');
+    session.setPreferences(preferences({ display: 'bilingual' }));
+    expect(span?.lang).toBe('ko-KR');
+    expect(span?.textContent).toContain('오늘');
+    session.setPreferences(preferences());
+    expect(span?.lang).toBe('ja');
+    session.restore();
+    expect(span?.lang).toBe('ko-KR');
+  });
+
+  it('keeps the inherited source language on bilingual originals across display changes', async () => {
+    document.documentElement.lang = 'ko-KR';
+    document.body.innerHTML = '<p>오늘 날씨가 아주 좋습니다.</p>';
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+      { display: 'bilingual' },
+    );
+    await session.translate();
+    await session.whenIdle();
+    const p = document.querySelector('p');
+    expect(p?.closest('[lang]')?.getAttribute('lang')).toBe('ko-KR');
+    expect(p?.querySelector('sakutto-line')?.getAttribute('lang')).toBe('ja');
+    session.setPreferences(preferences());
+    expect(p?.closest('[lang]')?.getAttribute('lang')).toBe('ja');
+    session.restore();
+    expect(p?.hasAttribute('lang')).toBe(false);
+  });
+
+  it.each([null, '', 'ko-KR'])('restores the exact document language %s', async (original) => {
+    const root = document.documentElement;
+    if (original === null) root.removeAttribute('lang');
+    else root.lang = original;
+    document.body.innerHTML = '<p>오늘 날씨가 아주 좋습니다.</p>';
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    expect(root.lang).toBe('ja');
+    session.restore();
+    expect(root.getAttribute('lang')).toBe(original);
+  });
+
+  it.each(['fr', null])('honours document language updates by the page (%s)', async (next) => {
+    const root = document.documentElement;
+    root.lang = 'ko';
+    document.body.innerHTML = '<p>오늘 날씨가 아주 좋습니다.</p>';
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    if (next === null) root.removeAttribute('lang');
+    else root.lang = next;
+    session.restore();
+    expect(root.getAttribute('lang')).toBe(next);
+  });
+
+  it.each(['ja', 'ja-easy'])(
+    'marks nested headings and paragraphs for %s without changing siblings',
+    async (targetLanguage) => {
+      document.documentElement.lang = 'ko';
+      document.body.innerHTML =
+        '<section lang="ko"><h3>오늘의 날씨 예보</h3><p>내일은 날씨가 맑겠습니다.</p>' +
+        '<div translate="no">원문 그대로</div></section>';
+      const session = start(
+        document,
+        immediate(() => '明日は晴れです。'),
+        { targetLanguage },
+      );
+      await session.translate();
+      await session.whenIdle();
+      const heading = document.querySelector('h3');
+      const paragraph = document.querySelector('p');
+      expect(heading?.textContent).toBe('明日は晴れです。');
+      expect(heading?.getAttribute('lang')).toBe('ja');
+      expect(paragraph?.getAttribute('lang')).toBe('ja');
+      expect(document.querySelector('section')?.lang).toBe('ko');
+      expect(document.querySelector('div')?.closest('[lang]')?.getAttribute('lang')).toBe('ko');
+
+      session.setPreferences(preferences({ targetLanguage, display: 'bilingual' }));
+      expect(heading?.getAttribute('lang')).toBe('ja');
+      expect(paragraph?.hasAttribute('lang')).toBe(false);
+      expect(paragraph?.querySelector('sakutto-line')?.getAttribute('lang')).toBe('ja');
+      session.setPreferences(preferences({ targetLanguage }));
+      expect(paragraph?.getAttribute('lang')).toBe('ja');
+      session.restore();
+      expect(heading?.hasAttribute('lang')).toBe(false);
+      expect(paragraph?.hasAttribute('lang')).toBe(false);
+      expect(paragraph?.textContent).toBe('내일은 날씨가 맑겠습니다.');
+    },
+  );
+
+  it('restores explicit regional and empty tags and leaves root-only paragraphs alone', async () => {
+    document.documentElement.lang = 'ko';
+    document.body.innerHTML =
+      '<p lang="ko-KR">한국어로 작성된 문장입니다.</p><p lang="">다른 문장입니다.</p><p>마지막 문장입니다.</p>';
+    const session = start(
+      document,
+      immediate(() => 'Translated sentence.'),
+      { targetLanguage: 'en' },
+    );
+    await session.translate();
+    await session.whenIdle();
+    const tags = () => Array.from(document.querySelectorAll('p'), (p) => p.getAttribute('lang'));
+    expect(tags()).toEqual(['en', 'en', null]);
+    session.restore();
+    expect(tags()).toEqual(['ko-KR', '', null]);
+  });
+
+  it('does not undo language changes made by the site', async () => {
+    document.documentElement.lang = 'ko';
+    document.body.innerHTML = '<article lang="ko"><p>새로운 소식입니다.</p></article>';
+    const session = start(
+      document,
+      immediate(() => 'お知らせです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    const p = document.querySelector('p');
+    expect(p?.lang).toBe('ja');
+    p?.setAttribute('lang', 'fr');
+    session.restore();
+    expect(p?.lang).toBe('fr');
+  });
+});
+
 describe('X detail conversation', () => {
   function xEngine(seen: string[]): PageEngine {
     return engineOf(async function* (segments) {
@@ -8224,6 +8370,75 @@ describe('X detail conversation', () => {
     display: 'bilingual' as const,
     auto: 'always' as const,
   };
+
+  it.each([
+    ['data-testid="tweetText"', 19],
+    ['data-testid="tweetText"', 79],
+    ['data-testid="tweetText"', 80],
+    ['dir="auto" class="whitespace-pre-wrap"', 19],
+  ] as const)('keeps X post originals for %s at length %i', async (attributes, length) => {
+    document.documentElement.lang = 'ko';
+    const source = '오늘 날씨가 좋습니다. '.repeat(8).slice(0, length - 2) + '요.';
+    document.body.innerHTML =
+      `<article><div id="post" lang="ko" ${attributes}><span>${source}</span></div></article>` +
+      '<div id="label">다음 페이지</div>';
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+      { display: 'bilingual' },
+    );
+    await session.translate();
+    await session.whenIdle();
+
+    const post = document.querySelector('#post');
+    expect(document.querySelector('#label')?.textContent).toBe('今日は晴れです。');
+    expect(post?.querySelector('span')?.textContent).toBe(source);
+    expect(post?.getAttribute('lang')).toBe('ko');
+    expect(post?.querySelector('sakutto-line')?.textContent).toBe('今日は晴れです。');
+    expect(post?.querySelector('sakutto-line')?.getAttribute('lang')).toBe('ja');
+    expect(document.querySelector('#label sakutto-line')).toBeNull();
+  });
+
+  it('tracks X post language across replacement, bilingual display and restore', async () => {
+    document.documentElement.lang = 'ko';
+    document.body.innerHTML =
+      '<article><div data-testid="tweetText" lang="ko-KR"><span>오늘 날씨가 좋습니다.</span></div></article>';
+    const post = document.querySelector('[data-testid="tweetText"]');
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    expect(post?.textContent).toBe('今日は晴れです。');
+    expect(post?.getAttribute('lang')).toBe('ja');
+
+    session.setPreferences(preferences({ display: 'bilingual' }));
+    expect(post?.getAttribute('lang')).toBe('ko-KR');
+    expect(post?.querySelector('sakutto-line')?.getAttribute('lang')).toBe('ja');
+    session.setPreferences(preferences());
+    expect(post?.getAttribute('lang')).toBe('ja');
+    session.restore();
+    expect(post?.getAttribute('lang')).toBe('ko-KR');
+    expect(post?.textContent).toBe('오늘 날씨가 좋습니다.');
+  });
+
+  it('respects a new language set by the page on a recycled X post', async () => {
+    document.documentElement.lang = 'ko';
+    document.body.innerHTML =
+      '<article><div lang="ko" dir="auto" class="whitespace-pre-wrap">오늘 날씨가 좋습니다.</div></article>';
+    const post = document.querySelector('article div');
+    const session = start(
+      document,
+      immediate(() => '今日は晴れです。'),
+    );
+    await session.translate();
+    await session.whenIdle();
+    expect(post?.getAttribute('lang')).toBe('ja');
+    post?.setAttribute('lang', 'fr');
+    session.restore();
+    expect(post?.getAttribute('lang')).toBe('fr');
+  });
 
   it('translates a reply mounted in the same tick as the main tweet is painted', async () => {
     document.documentElement.lang = 'ja';

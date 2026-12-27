@@ -12,6 +12,11 @@ const X_POST_BODY_SELECTOR = 'div[lang][dir="auto"][class*="whitespace-pre-wrap"
 /** How many ancestors may sit between the body and its post `article`. */
 const POST_ARTICLE_DEPTH = 6;
 
+/** Both signed-in and guest posts, independent of length and line wrapping. */
+export function isXPostText(element: Element): boolean {
+  return element.matches('[data-testid="tweetText"]') || isXPostBody(element);
+}
+
 export function isXPostBody(element: Element): boolean {
   if (!element.matches(X_POST_BODY_SELECTOR)) return false;
   let parent = element.parentElement;

@@ -32,12 +32,18 @@ import type {
   TranslationChunk,
 } from '@sakutto/core/engine/types';
 import { glossaryKey, mergeGlossary } from '@sakutto/core/shared/glossary';
+import {
+  applyDocumentLanguage,
+  rememberDocumentLanguage,
+  restoreDocumentLanguage,
+} from '@/shared/document-language';
 import { segmentSourceText } from '@/shared/source-break-marks';
 import {
   chooseTargetLanguage,
   effectivePageTarget,
   isPlamoOnlyTarget,
   isTargetLanguage,
+  JA_EASY_TARGET,
   type TargetLanguage,
 } from '@/shared/languages';
 import type { PageCommandName } from '@/shared/messages';
@@ -96,6 +102,8 @@ import {
   bandForRect,
   contentKind,
   isBodyProse,
+  isChromeBlock,
+  isMetadataBlock,
   lookaheadScreens,
   translationConcurrencyFor,
   translationPriority,
@@ -117,11 +125,12 @@ import {
   isCurrentGitHubComment,
   placeholderIds,
   visibleOriginal,
+  type InlineFrame,
   type SegmentModel,
 } from './segment';
 import { REVEAL_STREAM_AFTER_MS, Revealer, type RevealKind } from './reveal';
 import type { SiteAuto, SiteRule } from './sites';
-import { shouldPreserveNewlines } from './x-post';
+import { isXPostText, shouldPreserveNewlines } from './x-post';
 
 /** The engine packs by the same rule, so a request the page packs is not split up again. */
 const PACK_TOKEN_LIMIT = DEFAULT_BATCHING.maxBatchTokens;
@@ -292,6 +301,8 @@ interface Live {
   /** Body copy (or a heading) when the block was first seen, before any paint. */
   bodyProse: boolean;
   lang: string | null;
+  languageMode?: boolean;
+  languageChanges?: Map<Element, { original: string | null; applied: string }>;
   index: number;
   band: VisibilityBand;
   state: LiveState;
@@ -1154,9 +1165,9 @@ export class PageSession {
     this.visibleHeadingStarted = false;
     this.visibleProseStarted = false;
     this.lastRateAt = 0;
-    this.rememberSourceLanguage();
+    rememberDocumentLanguage(this.doc.documentElement);
     this.alignTargetLanguage();
-    this.doc.documentElement.lang = this.prefs.targetLanguage;
+    applyDocumentLanguage(this.doc.documentElement, this.renderedLanguage);
     this.publishState();
     try {
       await this.requestScan();
@@ -1178,11 +1189,7 @@ export class PageSession {
     this.modelMissingFault = false;
     this.overlay.hideFolderEnable();
     this.targetAdjusted = false;
-    const source = this.doc.documentElement.getAttribute('data-sakutto-source-lang');
-    if (source !== null) {
-      this.doc.documentElement.lang = source;
-      this.doc.documentElement.removeAttribute('data-sakutto-source-lang');
-    }
+    restoreDocumentLanguage(this.doc.documentElement);
     this.revealer.clear();
     this.invalidatePaints();
     this.throughputSamples = [];
@@ -1915,12 +1922,6 @@ export class PageSession {
     if (current.state !== 'running') current.state = 'idle';
     this.abortBatches((batch) => batch.priority <= 0, false);
     this.pump();
-  }
-
-  private rememberSourceLanguage(): void {
-    const root = this.doc.documentElement;
-    if (root.hasAttribute('data-sakutto-source-lang')) return;
-    root.setAttribute('data-sakutto-source-lang', root.lang);
   }
 
   private sourceLanguage(): string | null {
@@ -3726,6 +3727,7 @@ export class PageSession {
       model.block.setAttribute('data-sakutto-id', item.id);
       if (item.engine) model.block.setAttribute('data-sakutto-engine', item.engine);
 
+      this.applyBlockLanguage(item, model, bilingual);
       if (bilingual) {
         // A pre-wrap body is translated one source line per request. Keep each answer
         // on its own line while the rest are still decoding, including sentence-mode
@@ -3733,7 +3735,7 @@ export class PageSession {
         const lineAligned = item.linePieces !== undefined && shouldPreserveNewlines(model.block);
         showBilingual(model, text, item.created, lineAligned);
         const line = model.block.querySelector(LINE_TAG);
-        if (line instanceof HTMLElement) line.lang = this.prefs.targetLanguage;
+        if (line instanceof HTMLElement) line.lang = this.renderedLanguage;
         if (!partial || !model.placeholder) model.block.removeAttribute('data-sakutto-pending');
       } else if (partial) {
         removeTranslationUi(model.block);
@@ -3794,7 +3796,7 @@ export class PageSession {
     if (this.active && !this.navigating && !this.pageController) {
       this.pageController = new AbortController();
     }
-    if (this.active) this.doc.documentElement.lang = this.prefs.targetLanguage;
+    if (this.active) applyDocumentLanguage(this.doc.documentElement, this.renderedLanguage);
     const target = isPlamoOnlyTarget(this.prefs.targetLanguage)
       ? null
       : canonicalPageLanguage(this.prefs.targetLanguage);
@@ -3822,6 +3824,61 @@ export class PageSession {
     this.pump();
   }
 
+  private get renderedLanguage(): string {
+    const target = this.prefs.targetLanguage;
+    return target === JA_EASY_TARGET ? 'ja' : target;
+  }
+
+  private applyBlockLanguage(item: Live, model: SegmentModel, bilingual: boolean): void {
+    // Streaming paints reuse the same nodes. Only walk their language tags once per mode.
+    if (item.languageMode === bilingual) return;
+    this.restoreBlockLanguage(item);
+    item.languageMode = bilingual;
+    const block = model.block;
+    const owner = block.closest('[lang]');
+    if (bilingual) {
+      // The root now describes the translation. Keep its old language on the original.
+      const root = block.ownerDocument.documentElement;
+      if (!owner || owner === root) {
+        const source = root.getAttribute('data-sakutto-source-lang') || item.lang;
+        if (source && source !== root.lang) this.overrideLanguage(item, block, source);
+      }
+      return;
+    }
+
+    const target = this.renderedLanguage;
+    if (owner?.getAttribute('lang') !== target) this.overrideLanguage(item, block, target);
+    if (model.children.length) this.applyInlineLanguage(item, model.children, target);
+  }
+
+  private applyInlineLanguage(item: Live, children: InlineFrame[], target: string): void {
+    for (const child of children) {
+      if (child.kept || child.script) continue;
+      if (child.element.hasAttribute('lang')) this.overrideLanguage(item, child.element, target);
+      this.applyInlineLanguage(item, child.children, target);
+    }
+  }
+
+  private overrideLanguage(item: Live, element: Element, applied: string): void {
+    const original = element.getAttribute('lang');
+    if (original === applied) return;
+    item.languageChanges ??= new Map();
+    item.languageChanges.set(element, { original, applied });
+    element.setAttribute('lang', applied);
+  }
+
+  private restoreBlockLanguage(item: Live): void {
+    delete item.languageMode;
+    if (!item.languageChanges) return;
+    for (const [element, tag] of item.languageChanges) {
+      // A virtualized block may already carry a new language set by the page.
+      if (element.getAttribute('lang') !== tag.applied) continue;
+      if (tag.original === null) element.removeAttribute('lang');
+      else element.setAttribute('lang', tag.original);
+    }
+    delete item.languageChanges;
+  }
+
   private resetLive(item: Live): void {
     this.changingReveal(() => {
       if (!item.model) return;
@@ -3836,6 +3893,7 @@ export class PageSession {
       delete item.fastFlushLength;
       this.cancelFastFlush(item);
       this.editDom(() => {
+        this.restoreBlockLanguage(item);
         restoreSegment(model, item.created);
         removeTranslationUi(block);
         for (const node of item.originalChildren) {
@@ -3858,6 +3916,7 @@ export class PageSession {
     const model = item.model;
     if (!model) return;
     this.editDom(() => {
+      this.restoreBlockLanguage(item);
       removeTranslationUi(model.block);
       for (const node of item.created) node.remove();
       item.created.length = 0;
@@ -4004,6 +4063,7 @@ export class PageSession {
       if (item.model) {
         if (restore) this.resetLive(item);
         else {
+          this.restoreBlockLanguage(item);
           this.restoreSourceSlots(item);
           this.revealer.forget(item.model.block);
           this.shown.delete(item.model.block);
@@ -4563,6 +4623,7 @@ export class PageSession {
         // React can replace the children while the request is in flight, before there is
         // any cached translation to repaint. Rebind now so the final paint writes to the
         // live nodes instead of the detached ones the request started with.
+        this.restoreBlockLanguage(existing);
         existing.model = model;
         existing.originalChildren = model.order.filter(
           (node) => !(node instanceof Element && isOwnUi(node)),
@@ -4605,6 +4666,7 @@ export class PageSession {
       // React can replace the children while keeping this block mounted. Rebind the live
       // segment to those new nodes, then put back cached output the reconciliation removed.
       // A later scan would skip this already-known block and leave the source text bare.
+      this.restoreBlockLanguage(existing);
       existing.model = model;
       existing.originalChildren = model.order.filter(
         (node) => !(node instanceof Element && isOwnUi(node)),
@@ -4735,6 +4797,7 @@ export class PageSession {
       this.revealer.forget(block);
       this.shown.delete(block);
       this.editDom(() => {
+        this.restoreBlockLanguage(item);
         removeTranslationUi(block);
         block.removeAttribute('data-sakutto-pending');
         block.removeAttribute('data-sakutto-engine');
@@ -4857,7 +4920,10 @@ export class PageSession {
 
   private keepsOriginalVisible(item: Live): boolean {
     const block = item.model?.block;
-    return item.kind === 'prose' && !item.heading && block !== undefined && isBodyCopy(block);
+    if (!block || item.heading) return false;
+    if (item.kind === 'prose') return isBodyCopy(block);
+    // A short post is still body copy even when queued at UI priority.
+    return isXPostText(block) && !isChromeBlock(block) && !isMetadataBlock(block);
   }
 
   private bindPointerRoot(root: Document | ShadowRoot): void {

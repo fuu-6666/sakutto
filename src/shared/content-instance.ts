@@ -1,5 +1,6 @@
 import { browser, type Browser } from 'wxt/browser';
 import { collectDocuments, collectShadowRoots } from '@/dom/blocks';
+import { restoreDocumentLanguage } from './document-language';
 import { registerContentPortReconnect, trackContentPort } from './content-port-lifecycle';
 import { readRuntimeLastError } from './runtime-last-error';
 
@@ -191,11 +192,7 @@ export function purgeForeignPageArtifacts(doc: Document, keepInstanceToken: stri
     doc.documentElement.style.paddingTop = '';
   }
 
-  const sourceLang = doc.documentElement.getAttribute('data-sakutto-source-lang');
-  if (sourceLang !== null) {
-    doc.documentElement.lang = sourceLang;
-    doc.documentElement.removeAttribute('data-sakutto-source-lang');
-  }
+  restoreDocumentLanguage(doc.documentElement);
   for (const attr of STALE_DOC_ATTRS) doc.documentElement.removeAttribute(attr);
 
   const roots: ParentNode[] = [];
