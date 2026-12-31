@@ -1,0 +1,1053 @@
+WebGPU: keep MMVQ accumulation order on NVIDIA Turing wave32
+
+Run the original waves in sequence, reducing groups of up to 32 outputs.
+Use the original shader for incomplete row groups. Include this decision in the cache key.
+Limit vector attention mask classification to the tile and read contiguous f16 V vectors.
+The tile path keeps its K staging and reads f16 V directly.
+Specialize the packed word load for the two Q6_K alignments.
+Use up to sixteen columns for Q4_K and Q6_K on this path.
+Share pipelines for short batches while preserving source and destination bounds.
+Reduce 128-wide, disjoint RMS_NORM_MUL heads in one wave with the same sum tree.
+Keep four weight rows and consume one input column at a time for wide groups.
+For Q4_K, unpack the two Q8_1 half coefficients from a single word.
+Compact unmasked vector keys, scatter scores to the original lanes and retain the existing sum tree.
+Share the set of live K rows and walk nonzero f16 probabilities in increasing KV order.
+Read eight adjacent vectors in the 32-way attention reduction.
+Read four adjacent packed Q6_K words together and retain the original block traversal and dot products.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -118,6 +118,16 @@
+     std::string architecture;
+ };
+ 
++template <typename Caps>
++inline bool ggml_webgpu_is_turing_wave32(const std::string & vendor, const std::string & architecture, const Caps & caps) {
++    return vendor == "nvidia" && architecture == "turing" && caps.supports_subgroups &&
++           caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32;
++}
++
++inline bool ggml_webgpu_is_turing_wave32(const ggml_webgpu_shader_lib_context & context) {
++    return ggml_webgpu_is_turing_wave32(context.vendor, context.architecture, context);
++}
++
+ struct webgpu_pipeline {
+     wgpu::ComputePipeline pipeline;
+     std::string           name;
+@@ -302,9 +312,11 @@
+     bool inplace;      // rn_src == dst
+     bool overlap;      // mul_src == dst
+     bool src_overlap;  // rn_src binding overlaps mul_src binding
++    bool turing_head;
+ 
+     bool operator==(const ggml_webgpu_rms_norm_mul_pipeline_key & other) const {
+-        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap;
++        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap &&
++               turing_head == other.turing_head;
+     }
+ };
+ 
+@@ -314,6 +326,7 @@
+         ggml_webgpu_hash_combine(seed, key.inplace);
+         ggml_webgpu_hash_combine(seed, key.overlap);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.turing_head);
+         return seed;
+     }
+ };
+@@ -987,11 +1000,12 @@
+     bool      use_mmvq;
+     bool      src_overlap;
+     uint32_t  wg_size;
++    bool      turing_mmvq;
+ 
+     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
+-               wg_size == other.wg_size;
++               wg_size == other.wg_size && turing_mmvq == other.turing_mmvq;
+     }
+ };
+ 
+@@ -1005,6 +1019,7 @@
+         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
+         ggml_webgpu_hash_combine(seed, key.wg_size);
++        ggml_webgpu_hash_combine(seed, key.turing_mmvq);
+         return seed;
+     }
+ };
+@@ -2031,7 +2046,8 @@
+         return quantize_q8_pipelines[key];
+     }
+ 
+-    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
++    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context,
++                                             bool src_overlap, bool use_mmvq) {
+         ggml_webgpu_mul_mat_vec_pipeline_key key = {};
+         key.src0_type                            = context.src0->type;
+         key.src1_type                            = context.src1->type;
+@@ -2040,8 +2056,9 @@
+                              1 :
+                              0;
+         key.num_cols   = context.dst->ne[1];
+-        key.use_mmvq =
+-            ggml_webgpu_can_use_mmvq(context.src0, context.src1, context.supports_dot_product, context.vendor);
++        // Check MMVQ eligibility on the original tensors. A view may have several
++        // batches of eight or sixteen columns for a two-dimensional product.
++        key.use_mmvq    = use_mmvq;
+         key.src_overlap = src_overlap;
+         key.wg_size     = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+         // A k-quant thread reads 16 values of the row, so a row of K values has work for K / 16 threads.
+@@ -2053,6 +2070,20 @@
+             const uint32_t sg      = std::max<uint32_t>(context.max_subgroup_size, 16);
+             const uint32_t threads = (uint32_t) (context.src0->ne[0] / 16);
+             key.wg_size            = std::min<uint32_t>(key.wg_size, (threads + sg - 1) / sg * sg);
++        }
++
++        // The wave32 shader preserves the existing stride. Only skip the read guard
++        // if the last group has all four rows, including after a pipeline cache hit.
++        key.turing_mmvq = key.use_mmvq && ggml_webgpu_is_turing_wave32(context) &&
++                          (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K) &&
++                          WEBGPU_MUL_MAT_VEC_K_Q_OUTPUTS_PER_WG == 4 && context.dst->ne[0] % 4 == 0 &&
++                          key.wg_size > 32 && key.wg_size <= 256 && key.wg_size % 32 == 0 &&
++                          key.num_cols >= 1 && key.num_cols <= 16;
++
++        // Reuse the same pipeline for short final batches. The uniforms keep the
++        // true column count for addressing, including the output buffer stride.
++        if (key.turing_mmvq && key.num_cols >= 3) {
++            key.num_cols = key.num_cols > 8 ? 16 : 8;
+         }
+ 
+         auto it = mul_mat_vec_pipelines.find(key);
+@@ -2196,10 +2227,14 @@
+             variant += "_vectorized";
+         }
+         defines.push_back(std::string("NUM_COLS=") + std::to_string(key.num_cols));
++        if (key.turing_mmvq) {
++            defines.push_back("TURING_REDUCE_SCATTER");
++            variant += "_rs32";
++        }
+ 
+         auto processed            = preprocessor.preprocess(shader_src, defines);
+         auto decisions            = std::make_shared<ggml_webgpu_mul_mat_vec_shader_decisions>();
+-        decisions->wg_size        = wg_size;
++        decisions->wg_size        = key.turing_mmvq ? 32u : wg_size;
+         decisions->outputs_per_wg = outputs_per_wg;
+         decisions->vec_size       = key.vectorized ? 4 : 1;
+ 
+@@ -2742,11 +2777,16 @@
+         return unary_pipelines[key];
+     }
+ 
+-    webgpu_pipeline get_rms_norm_mul_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
++    webgpu_pipeline get_rms_norm_mul_pipeline(const ggml_webgpu_shader_lib_context & context,
++                                             bool src_overlap, bool turing_wave32) {
+         ggml_webgpu_rms_norm_mul_pipeline_key key = {};
+         key.inplace                               = ggml_webgpu_tensor_equal(context.src0, context.dst);
+         key.overlap                               = ggml_webgpu_tensor_equal(context.src1, context.dst);
+         key.src_overlap                           = src_overlap;
++        // A whole head fits in four values per lane. Preserve the general
++        // shader for all aliasing layouts and for other reduction sizes.
++        key.turing_head = turing_wave32 && context.max_wg_size == 1024 && context.dst->ne[0] == 4 * 32 &&
++                          !key.inplace && !key.overlap && !key.src_overlap;
+ 
+         auto it = rms_norm_mul_pipelines.find(key);
+         if (it != rms_norm_mul_pipelines.end()) {
+@@ -2768,11 +2808,16 @@
+             variant += "_src_overlap";
+         }
+ 
+-        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
++        const uint32_t wg_size = key.turing_head ? 32u : context.max_wg_size;
++        if (key.turing_head) {
++            defines.push_back("TURING_RMS_HEAD");
++            variant += "_head32";
++        }
++        defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+ 
+         auto processed                  = preprocessor.preprocess(wgsl_rms_norm_mul, defines);
+         auto pipeline_decisions         = std::make_shared<ggml_webgpu_rms_norm_mul_shader_decisions>();
+-        pipeline_decisions->wg_size     = context.max_wg_size;
++        pipeline_decisions->wg_size     = wg_size;
+         pipeline_decisions->inplace     = key.inplace;
+         pipeline_decisions->overlap     = key.overlap;
+         pipeline_decisions->src_overlap = key.src_overlap;
+@@ -3028,6 +3073,21 @@
+             if (!ggml_webgpu_adapter_is_amd(context.vendor, context.architecture)) {
+                 defines.push_back("SKIP_MASKED_TILES");
+                 variant += "_skipmt";
++                // The tile shader reads adjacent V vectors across the subgroup.
++                if (ggml_webgpu_is_turing_wave32(context) && key.common.has_mask &&
++                    key.common.v_type == GGML_TYPE_F16 && !kv_overlap &&
++                    key.common.head_dim_v == context.max_subgroup_size * 4) {
++                    defines.push_back("TURING_TILE_V");
++                    variant += "_direct_v";
++                    // Each lane can report two scores in two 32-bit ballots.
++                    if (!key.common.k_direct && key.common.k_type == GGML_TYPE_F16 &&
++                        key.common.head_dim_qk == key.common.head_dim_v &&
++                        decisions.kv_tile <= 2 * context.max_subgroup_size &&
++                        decisions.wg_size == decisions.q_tile * context.max_subgroup_size) {
++                        defines.push_back("TURING_SPARSE_TILE");
++                        variant += "_sparse";
++                    }
++                }
+             }
+         } else {
+             shader_src = wgsl_flash_attn;
+@@ -3076,6 +3136,19 @@
+         defines.push_back(std::string("D_SPLIT=") + std::to_string(d_split));
+         variant += "_dsplit" + std::to_string(d_split);
+ 
++        // A single 32-lane subgroup covers the head in contiguous vec4 columns.
++        if (ggml_webgpu_is_turing_wave32(context) && key.common.has_mask &&
++            key.common.v_direct && key.common.v_type == GGML_TYPE_F16 && !kv_overlap && d_split == 4 &&
++            decisions.kv_tile == 32 && key.common.head_dim_v == decisions.wg_size * 4) {
++            defines.push_back("TURING_PV");
++            variant += "_pv32";
++            if (key.common.k_direct && key.common.k_type == GGML_TYPE_F16 &&
++                key.common.head_dim_qk == key.common.head_dim_v) {
++                defines.push_back("TURING_SPARSE_VEC");
++                variant += "_sparse";
++            }
++        }
++
+         auto            pipeline_decisions = std::make_shared<ggml_webgpu_flash_attn_vec_decisions>(decisions);
+         webgpu_pipeline pipeline =
+             ggml_webgpu_create_pipeline(device, preprocessor.preprocess(wgsl_flash_attn_vec_split, defines), variant);
+@@ -3101,6 +3174,10 @@
+         uint32_t wg_size = 1;
+         while ((wg_size << 1) <= context.max_wg_size) {
+             wg_size <<= 1;
++        }
++        // One workgroup classifies one KV tile. Extra lanes just lengthen the serial min/max scan.
++        if (ggml_webgpu_is_turing_wave32(context) && kv_tile == 32) {
++            wg_size = std::min(wg_size, kv_tile);
+         }
+         defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+         variant += std::string("_wg") + std::to_string(wg_size);
+@@ -3139,8 +3216,17 @@
+         defines.push_back(std::string("HEAD_DIM_V=") + std::to_string(key.head_dim_v));
+         variant += std::string("_hsv") + std::to_string(key.head_dim_v);
+ 
+-        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
+-        variant += std::string("_wg") + std::to_string(context.max_wg_size);
++        // Keep the original split width in the cache key. When 32 groups
++        // contributed, four subgroups can reduce eight vec4 outputs each.
++        const bool striped = ggml_webgpu_is_turing_wave32(context) && key.dst_type == GGML_TYPE_F32 &&
++                             key.head_dim_v == 4 * 32 && key.wg_size == 32 * 32;
++        const uint32_t wg_size = striped ? 4 * 32 : key.wg_size;
++        defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
++        variant += std::string("_wg") + std::to_string(wg_size);
++        if (striped) {
++            defines.push_back("TURING_REDUCE_8");
++            variant += "_stripe8";
++        }
+ 
+         webgpu_pipeline pipeline =
+             ggml_webgpu_create_pipeline(device, preprocessor.preprocess(wgsl_flash_attn_vec_reduce, defines), variant);
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -1708,8 +1708,9 @@
+     shader_lib_ctx.max_subgroup_size              = ctx->global_ctx->capabilities.max_subgroup_size;
+     shader_lib_ctx.supports_dot_product           = ctx->global_ctx->capabilities.supports_dot_product;
+     shader_lib_ctx.vendor                         = ctx->global_ctx->vendor;
+-
+-    webgpu_pipeline pipeline  = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, false);
++    shader_lib_ctx.architecture                   = ctx->global_ctx->architecture;
++
++    webgpu_pipeline pipeline  = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, false, true);
+     auto *          decisions = static_cast<ggml_webgpu_mul_mat_vec_shader_decisions *>(pipeline.context.get());
+ 
+     const uint32_t        m      = (uint32_t) dst->ne[0];
+@@ -1752,18 +1753,24 @@
+                                              ggml_tensor *    src0,
+                                              ggml_tensor *    src1,
+                                              ggml_tensor *    dst) {
+-    // The vector shader takes up to four columns and also loops over batches. A wider output
+-    // runs through it as batches of four columns and one batch for the rest, not through the
+-    // much slower tiled matrix shader. The columns of a batch share one read of the weights.
++    // On Turing, unpack four weight rows once and stream up to sixteen
++    // input columns past them. Keep the existing dispatch order and
++    // handle any remaining columns in one final dispatch.
+     if (dst->ne[1] > 4 && ggml_webgpu_can_use_mmvq(src0, src1, ctx->global_ctx->capabilities.supports_dot_product,
+                                                    ctx->global_ctx->vendor)) {
+         std::vector<webgpu_dispatch_desc> dispatches;
+         ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
+-        const uint32_t batches = (uint32_t) dst->ne[1] / 4;
+-        const uint32_t rest    = (uint32_t) dst->ne[1] % 4;
+-        ggml_webgpu_append_mmvq_columns(ctx, src0, src1, dst, 4, batches, 0, dispatches);
++        const auto & global = *ctx->global_ctx;
++        // At 16 values per lane, at most 512 values already fit in a single wave.
++        const bool wide = ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities) &&
++                          (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
++                          src0->ne[0] > 32 * 16 && dst->ne[0] % 4 == 0;
++        const uint32_t columns = wide ? std::min<uint32_t>(16, (uint32_t) dst->ne[1]) : 4;
++        const uint32_t batches = (uint32_t) dst->ne[1] / columns;
++        const uint32_t rest    = (uint32_t) dst->ne[1] % columns;
++        ggml_webgpu_append_mmvq_columns(ctx, src0, src1, dst, columns, batches, 0, dispatches);
+         if (rest > 0) {
+-            ggml_webgpu_append_mmvq_columns(ctx, src0, src1, dst, rest, 1, batches * 4, dispatches);
++            ggml_webgpu_append_mmvq_columns(ctx, src0, src1, dst, rest, 1, batches * columns, dispatches);
+         }
+         return ggml_backend_webgpu_build_multi(ctx, dispatches);
+     }
+@@ -1790,6 +1797,7 @@
+     shader_lib_ctx.max_subgroup_size        = ctx->global_ctx->capabilities.max_subgroup_size;
+     shader_lib_ctx.supports_dot_product     = ctx->global_ctx->capabilities.supports_dot_product;
+     shader_lib_ctx.vendor                   = ctx->global_ctx->vendor;
++    shader_lib_ctx.architecture             = ctx->global_ctx->architecture;
+ 
+     // Get or create pipeline
+     webgpu_pipeline                   pipeline;
+@@ -1800,7 +1808,7 @@
+         if (use_mmvq) {
+             ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
+         }
+-        pipeline = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap);
++        pipeline = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap, use_mmvq);
+     } else {
+         pipeline = ctx->shader_lib->get_mul_mat_fast_pipeline(shader_lib_ctx, src_overlap);
+     }
+@@ -2810,9 +2818,11 @@
+     shader_lib_ctx.dst                            = dst;
+     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+ 
+-    const bool      src_overlap = ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, rn_src, mul_src);
+-    webgpu_pipeline pipeline    = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap);
+-    auto *          decisions   = static_cast<ggml_webgpu_rms_norm_mul_shader_decisions *>(pipeline.context.get());
++    const auto & global        = *ctx->global_ctx;
++    const bool   turing_wave32 = ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities);
++    const bool   src_overlap   = ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, rn_src, mul_src);
++    webgpu_pipeline pipeline = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap, turing_wave32);
++    auto * decisions = static_cast<ggml_webgpu_rms_norm_mul_shader_decisions *>(pipeline.context.get());
+ 
+     if (decisions->src_overlap) {
+         const ggml_webgpu_merged_binding_range merged_range =
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
+@@ -64,11 +64,17 @@
+ 
+ fn load_u32_at_src0(byte_offset: u32) -> u32 {
+     let word_idx = byte_offset / 4u;
++#if defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q6_K)
++    // Q6_K has a 210-byte block. Its packed words start at even byte offsets.
++    let lo = SRC0[word_idx];
++    return select(lo, (lo >> 16u) | (SRC0[word_idx + 1u] << 16u), (byte_offset & 2u) != 0u);
++#else
+     let shift = (byte_offset & 0x3u) * 8u;
+     let lo = SRC0[word_idx];
+     let hi = SRC0[word_idx + 1u];
+     let shifted = (lo >> shift) | (hi << (32u - shift));
+     return select(shifted, lo, shift == 0u);
++#endif
+ }
+ 
+ fn load_f16_at_src0(byte_offset: u32) -> f16 {
+@@ -151,8 +157,13 @@
+ 
+ #ifdef Q8_1_T
+ struct q8_1 {
++#if defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q4_K)
++    // Same 36-byte Q8_1 record. Read both adjacent halves in one word.
++    ds: u32,
++#else
+     d: f16,
+     s: f16, // d * sum(qs[i])
++#endif
+     qs: array<u32, 8>
+ };
+ #endif
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_staging.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_staging.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_staging.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_staging.tmpl
+@@ -76,6 +76,12 @@
+ #else
+     for (var vec_idx_local = local_x; vec_idx_local < kv_count * Q_CHUNKS; vec_idx_local += WG_SIZE) {
+         let kv_local = vec_idx_local / Q_CHUNKS;
++#ifdef TURING_SPARSE_TILE
++        // No query row in this workgroup will read a masked-out key.
++        if ((k_live[kv_local / 32u] & (1u << (kv_local % 32u))) == 0u) {
++            continue;
++        }
++#endif
+         let chunk = vec_idx_local % Q_CHUNKS;
+         let global_k_row = kv_tile + kv_local;
+         let k_vec_index = (k_head_offset + global_k_row * params.stride_k1 + chunk * 4u) >> 2u;
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl
+@@ -33,7 +33,13 @@
+ var<workgroup> p_shmem: array<f16, Q_TILE * KV_TILE>;
+ #if defined(MASK) && defined(SKIP_MASKED_TILES)
+ // Per query row of the workgroup: 1 when the row may attend to a cell of the KV tile in hand.
++#ifdef TURING_SPARSE_TILE
++// Element i of the bitset covers KV positions 32*i through 32*i+31.
++var<workgroup> row_live: array<vec2<u32>, Q_TILE>;
++var<workgroup> k_live: vec2<u32>;
++#else
+ var<workgroup> row_live: array<u32, Q_TILE>;
++#endif
+ var<workgroup> tile_live_flag: u32;
+ #endif
+ 
+@@ -133,23 +139,45 @@
+                 let mask_idx = mask_global_offset + subgroup_id * params.seq_len_kv + kv_tile + kv_local;
+                 // only -inf counts as masked: any other value can still reach the sums
+                 if (bitcast<u32>(f32(mask[mask_idx])) != 0xff800000u) {
++#ifdef TURING_SPARSE_TILE
++                    lane_live |= 1u << slot;
++#else
+                     lane_live = 1u;
+-                }
+-            }
+-        }
++#endif
++                }
++            }
++        }
++#ifdef TURING_SPARSE_TILE
++        let live_bits = vec2<u32>(subgroupBallot((lane_live & 1u) != 0u).x,
++                                  subgroupBallot((lane_live & 2u) != 0u).x);
++        let live_row = (live_bits.x | live_bits.y) != 0u;
++        if (sg_inv_id == 0u && subgroup_id < Q_TILE) {
++            row_live[subgroup_id] = live_bits;
++        }
++#else
+         let live_row = subgroupMax(lane_live) != 0u;
+         if (sg_inv_id == 0u && subgroup_id < Q_TILE) {
+             row_live[subgroup_id] = select(0u, 1u, live_row);
+         }
++#endif
+ 
+         workgroupBarrier();
+ 
+         if (local_id.x == 0u) {
++#ifdef TURING_SPARSE_TILE
++            var any_live = vec2<u32>(0u);
++            for (var row = 0u; row < Q_TILE; row += 1u) {
++                any_live |= row_live[row];
++            }
++            k_live = any_live;
++            tile_live_flag = any_live.x | any_live.y;
++#else
+             var any_live = 0u;
+             for (var row = 0u; row < Q_TILE; row += 1u) {
+                 any_live |= row_live[row];
+             }
+             tile_live_flag = any_live;
++#endif
+         }
+         if (workgroupUniformLoad(&tile_live_flag) == 0u) {
+             continue;
+@@ -180,6 +208,10 @@
+ 
+                 let global_k_row = kv_tile + kv_local;
+                 var dot_val = 0.0;
++#ifdef TURING_SPARSE_TILE
++                // Do not read an unstaged key. The mask is still applied below.
++                if ((lane_live & (1u << slot)) != 0u) {
++#endif
+                 for (var chunk = 0u; chunk < Q_CHUNKS; chunk += 1u) {
+                     let q_off = q_base + chunk * 4u;
+                     let qv = vec4<Q_TYPE>(
+@@ -195,6 +227,9 @@
+                         kv_shmem[kv_off + 3u]);
+                     dot_val += dot(vec4<f32>(qv), vec4<f32>(kv));
+                 }
++#ifdef TURING_SPARSE_TILE
++                }
++#endif
+ #ifdef LOGIT_SOFTCAP
+                 dot_val = params.logit_softcap * tanh(dot_val);
+ #endif
+@@ -215,18 +250,28 @@
+             out_regs[reg_idx] *= cur_exp;
+         }
+ 
++#ifdef TURING_SPARSE_TILE
++        var live_p = 0u;
++#endif
+         var local_sum = 0.0;
+         for (var slot = 0u; slot < score_slots; slot += 1u) {
+             let kv_local = sg_inv_id + slot * subgroup_size;
+             if (live_row && kv_local < kv_count) {
+                 let p = exp(local_scores[slot] - new_max);
+                 p_shmem[subgroup_p_offset + kv_local] = f16(p);
++#ifdef TURING_SPARSE_TILE
++                // Match the conversion in p_shmem. The denominator stays f32.
++                if (f16(p) != 0.0h) {
++                    live_p |= 1u << slot;
++                }
++#endif
+                 local_sum += p;
+             }
+         }
+ 
+         workgroupBarrier();
+ 
++#ifndef TURING_TILE_V
+         // The tile path stages K/V in shared memory so each tile can be reused across
+         // Q_TILE query rows. It therefore does not use the direct path.
+ #ifndef V_DIRECT
+@@ -236,7 +281,12 @@
+ #endif
+ 
+         workgroupBarrier();
+-
++#endif
++
++#ifdef TURING_SPARSE_TILE
++        let v_lo = subgroupBallot((live_p & 1u) != 0u).x;
++        let v_hi = subgroupBallot((live_p & 2u) != 0u).x;
++#endif
+         let tile_sum = subgroupAdd(local_sum);
+         exp_sum += tile_sum;
+         row_max = new_max;
+@@ -249,16 +299,43 @@
+                 }
+ 
+                 var acc = out_regs[reg_idx];
++#ifdef TURING_SPARSE_TILE
++                if (countOneBits(v_lo) + countOneBits(v_hi) > kv_count / 2u) {
++                    for (var kv_local = 0u; kv_local < kv_count; kv_local += 1u) {
++                        let p = f32(p_shmem[subgroup_p_offset + kv_local]);
++                        let v_idx = v_head_offset + (kv_tile + kv_local) * params.stride_v1 + chunk * 4u;
++                        let v4 = V[v_idx >> 2u];
++                        acc += p * vec4<f32>(v4);
++                    }
++                } else {
++                    // Iterate nonzero terms in the same order as the linear loop.
++                    for (var half_idx = 0u; half_idx < 2u; half_idx++) {
++                        for (var bits = select(v_lo, v_hi, half_idx == 1u); bits != 0u; bits &= bits - 1u) {
++                            let kv_local = half_idx * 32u + countTrailingZeros(bits);
++                            let p = f32(p_shmem[subgroup_p_offset + kv_local]);
++                            let v_idx = v_head_offset + (kv_tile + kv_local) * params.stride_v1 + chunk * 4u;
++                            let v4 = V[v_idx >> 2u];
++                            acc += p * vec4<f32>(v4);
++                        }
++                    }
++                }
++#else
+                 for (var kv_local = 0u; kv_local < kv_count; kv_local += 1u) {
+                     let p = f32(p_shmem[subgroup_p_offset + kv_local]);
++#ifdef TURING_TILE_V
++                    let v_idx = v_head_offset + (kv_tile + kv_local) * params.stride_v1 + chunk * 4u;
++                    let v4 = V[v_idx >> 2u];
++#else
+                     let kv_off = kv_local * HEAD_DIM_V + chunk * 4u;
+                     let v4 = vec4<f16>(
+                         kv_shmem[kv_off + 0u],
+                         kv_shmem[kv_off + 1u],
+                         kv_shmem[kv_off + 2u],
+                         kv_shmem[kv_off + 3u]);
++#endif
+                     acc += p * vec4<f32>(v4);
+                 }
++#endif
+                 out_regs[reg_idx] = acc;
+             }
+         }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_reduce.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_reduce.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_reduce.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_reduce.wgsl
+@@ -64,6 +64,30 @@
+     let inv_s = select(0.0, 1.0 / s, s != 0.0);
+ 
+     let row_tmp_base = params.tmp_data_base + rid * (HEAD_DIM_V * params.nwg);
++#ifdef TURING_REDUCE_8
++    // The 32 partial rows are interleaved across four groups of eight
++    // lanes. Read eight adjacent vectors and keep the same reduction tree.
++    let col = thread % 8u;
++    let batch = thread / 8u;
++    let dst_base = subgroup_id * 8u + col;
++    var terms: array<vec4<f32>, 8>;
++    for (var j = 0u; j < 8u; j++) {
++        let i = batch + j * 4u;
++        let weight = subgroupShuffle(ms, i);
++        let src = row_tmp_base + i * HEAD_DIM_V + dst_base * 4u;
++        if (i < params.nwg) {
++            terms[j] = vec4<f32>(tmp[src], tmp[src + 1u], tmp[src + 2u], tmp[src + 3u]) * weight;
++        }
++    }
++    let even = (terms[0] + terms[4]) + (terms[2] + terms[6]);
++    let odd  = (terms[1] + terms[5]) + (terms[3] + terms[7]);
++    var total = even + odd;
++    total += subgroupShuffleXor(total, 16u);
++    total += subgroupShuffleXor(total, 8u);
++    if (batch == 0u) {
++        dst[(row_base >> 2u) + dst_base] = total * inv_s;
++    }
++#else
+     for (var elem_base = subgroup_id * 4u; elem_base < HEAD_DIM_V; elem_base += num_subgroups * 4u) {
+         var weighted = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+         if (active_thread) {
+@@ -81,4 +105,5 @@
+             dst[dst_vec_index] = vec4<DST_TYPE>(vec4<f32>(sum_x, sum_y, sum_z, sum_w) * inv_s);
+         }
+     }
++#endif
+ }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
+@@ -44,6 +44,9 @@
+ #endif
+ #ifdef BLK
+ var<workgroup> tile_blk_state: u32;
++#ifdef TURING_SPARSE_VEC
++var<workgroup> k_lane: array<u32, KV_TILE>;
++#endif
+ #endif
+ 
+ // Storage for row max and exp sum during online softmax
+@@ -147,6 +150,23 @@
+         let blk_state = 1u;
+         let skip_tile = false;
+ #endif
++#ifdef TURING_SPARSE_VEC
++        // One subgroup owns the whole tile. A finite bias, even a very
++        // negative one, must still take part in the score calculation.
++        let apply_mask = blk_state != 2u;
++        var mask_value = 0.0;
++        if (apply_mask && sg_inv_id < kv_count) {
++            mask_value = f32(mask[mask_global_offset + kv_tile + sg_inv_id]);
++            mask_shmem[sg_inv_id] = mask_value;
++        }
++        let eligible = sg_inv_id < kv_count && (has_bias || bitcast<u32>(mask_value) != 0xff800000u);
++        let valid_bits = subgroupBallot(eligible).x;
++        let live_count = countOneBits(valid_bits);
++        let live_idx = countOneBits(valid_bits & ((1u << sg_inv_id) - 1u));
++        if (eligible) {
++            k_lane[live_idx] = sg_inv_id;
++        }
++#endif
+         for (var elem_idx = local_id.x; elem_idx < KV_TILE; elem_idx += WG_SIZE) {
+             inter_shmem[elem_idx] = 0.0;
+         }
+@@ -183,10 +203,20 @@
+         let tx = sg_inv_id % num_of_threads;
+         let ty = sg_inv_id / num_of_threads;
+           if (subgroup_id == 0u && q_row_start < params.seq_len_q) {
++#ifdef TURING_SPARSE_VEC
++              // The barrier above publishes k_lane. Scatter each dot product
++              // back to its original index before the online softmax.
++              for (var kv_base = 0u; kv_base < live_count; kv_base += subgroup_size / D_SPLIT) {
++                  let pos = kv_base + ty;
++                  let kv_idx = k_lane[pos];
++                  var partial_sum: f32 = 0.0;
++                  let kv_valid = pos < live_count;
++#else
+               for (var kv_base : u32 = 0u; kv_base < KV_TILE; kv_base += subgroup_size / D_SPLIT) {
+                   let kv_idx = kv_base + ty;
+                   var partial_sum: f32 = 0.0;
+                   let kv_valid = kv_idx < KV_TILE && (kv_tile + kv_idx) < params.seq_len_kv;
++#endif
+                   if (kv_valid) {
+                     for (var i = tx; i < (HEAD_DIM_QK / 4u); i += num_of_threads) {
+                         let q_off = i * 4u;
+@@ -264,6 +294,7 @@
+       }
+ 
+ 
++#ifndef TURING_SPARSE_VEC
+ #ifdef MASK
+       let apply_mask = !skip_tile && (blk_state != 2u);
+       if (apply_mask) {
+@@ -277,6 +308,7 @@
+       }
+ #else
+       let apply_mask = false;
++#endif
+ #endif
+ 
+       workgroupBarrier();
+@@ -347,6 +379,51 @@
+         workgroupBarrier();
+ 
+       if (!skip_tile) {
++#ifdef TURING_PV
++          // Each lane owns four adjacent outputs. Keep the four products per
++          // partial sum and the original 4, 2, 1 shuffle tree in the same order.
++          let base_element = sg_inv_id * 4u;
++          var accum: array<vec4<f32>, 8>;
++#ifdef TURING_SPARSE_VEC
++          let mask_bits = subgroupBallot(sg_inv_id < kv_count && inter_shmem[sg_inv_id] != 0.0).x;
++          if (countOneBits(mask_bits) > 16u) {
++              for (var part = 0u; part < 8u; part++) {
++                  var s = vec4<f32>(0.0);
++                  for (var idx = part; idx < KV_TILE; idx += 8u) {
++                      if (kv_tile + idx < params.seq_len_kv) {
++                          let off = v_head_offset + (kv_tile + idx) * params.stride_v1 + base_element;
++                          s += inter_shmem[idx] * vec4<f32>(V[off >> 2u]);
++                      }
++                  }
++                  accum[part] = s;
++              }
++          } else {
++              // Visit nonzero probabilities in increasing order. Each of the
++              // eight partial sums therefore keeps its original addition order.
++              for (var bits = mask_bits; bits != 0u; bits &= bits - 1u) {
++                  let idx = countTrailingZeros(bits);
++                  let off = v_head_offset + (kv_tile + idx) * params.stride_v1 + base_element;
++                  accum[idx % 8u] += inter_shmem[idx] * vec4<f32>(V[off >> 2u]);
++              }
++          }
++#else
++          for (var part = 0u; part < 8u; part++) {
++              var s = vec4<f32>(0.0);
++              for (var idx = part; idx < KV_TILE; idx += 8u) {
++                  if (kv_tile + idx < params.seq_len_kv) {
++                      let off = v_head_offset + (kv_tile + idx) * params.stride_v1 + base_element;
++                      s += inter_shmem[idx] * vec4<f32>(V[off >> 2u]);
++                  }
++              }
++              accum[part] = s;
++          }
++#endif
++          let sum = ((accum[0] + accum[4]) + (accum[2] + accum[6])) +
++                    ((accum[1] + accum[5]) + (accum[3] + accum[7]));
++          for (var component = 0u; component < 4u; component++) {
++              o_shmem[base_element + component] += sum[component];
++          }
++#else
+           // we have P (KV_TILE) in inter_shmem and V (KV_TILE x head_dim_v) in kv_shmem
+           // we want to compute O += P * V across the full KV tile
+           let ne_threads : u32 = subgroup_size / D_SPLIT;
+@@ -443,6 +520,7 @@
+                   }
+               }
+           }
++#endif
+       }
+ 
+         workgroupBarrier();
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -57,7 +57,67 @@
+ // "mul_mat_vec_acc.tmpl" requires params.k, params.m, params.stride_01
+ @group(0) @binding(DST_BINDING + 1) var<uniform> params: MulMatParams;
+ 
+-#ifdef USE_SUBGROUP_REDUCTION
++#ifdef TURING_REDUCE_SCATTER
++// One lane group owns an output scalar. Select which half of the columns
++// to retain before each exchange, so the partner sends only the needed half.
++fn merge_cols(a: vec4<f32>, b: vec4<f32>, lane: u32, bit: u32) -> vec4<f32> {
++    let high = (lane & bit) != 0u;
++    return select(a, b, high) + subgroupShuffleXor(select(b, a, high), bit);
++}
++
++#if NUM_COLS >= 5
++const LANES_PER_OUTPUT: u32 = 1u;
++#elif NUM_COLS >= 3
++const LANES_PER_OUTPUT: u32 = 2u;
++#elif NUM_COLS == 2
++const LANES_PER_OUTPUT: u32 = 4u;
++#else
++const LANES_PER_OUTPUT: u32 = 8u;
++#endif
++
++fn reduce_columns(acc: array<array<f32, 4>, NUM_COLS>, lane: u32, first: u32) -> f32 {
++    // Lanes for unused columns never store a result or read the next batch.
++    var c: array<vec4<f32>, 8>;
++    for (var i = 0u; i < min(u32(NUM_COLS), 8u); i++) {
++        let j = first + i;
++        c[i] = vec4<f32>(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
++    }
++#if NUM_COLS >= 5
++    let a0 = merge_cols(c[0], c[4], lane, 16u);
++    let a1 = merge_cols(c[1], c[5], lane, 16u);
++    let a2 = merge_cols(c[2], c[6], lane, 16u);
++    let a3 = merge_cols(c[3], c[7], lane, 16u);
++    let b0 = merge_cols(a0, a2, lane, 8u);
++    let b1 = merge_cols(a1, a3, lane, 8u);
++    let col = merge_cols(b0, b1, lane, 4u);
++#elif NUM_COLS >= 3
++    let a0 = merge_cols(c[0], c[2], lane, 16u);
++    let a1 = merge_cols(c[1], c[3], lane, 16u);
++    let col = merge_cols(a0, a1, lane, 8u);
++#elif NUM_COLS == 2
++    let col = merge_cols(c[0], c[1], lane, 16u);
++#else
++    let col = c[0];
++#endif
++    let row_bit = LANES_PER_OUTPUT * 2u;
++    let high = (lane & row_bit) != 0u;
++    let pair = select(col.xy, col.zw, high) +
++               subgroupShuffleXor(select(col.zw, col.xy, high), row_bit);
++    let odd_lane = (lane & LANES_PER_OUTPUT) != 0u;
++    var total = select(pair.x, pair.y, odd_lane) +
++                subgroupShuffleXor(select(pair.y, pair.x, odd_lane), LANES_PER_OUTPUT);
++#if NUM_COLS == 1
++    total += subgroupShuffleXor(total, 4u);
++#endif
++#if NUM_COLS <= 2
++    total += subgroupShuffleXor(total, 2u);
++#endif
++#if NUM_COLS <= 4
++    total += subgroupShuffleXor(total, 1u);
++#endif
++    return total;
++}
++#elif defined(USE_SUBGROUP_REDUCTION)
+ // Flattened as [col][row][subgroup] so all columns share a single barrier when num_subgroups > 1.
+ const MAX_SG: u32 = (u32(WG_SIZE) + 3u) / 4u;
+ var<workgroup> partial_sums: array<f32, NUM_COLS * OUTPUTS_PER_WG * MAX_SG>;
+@@ -71,7 +131,11 @@
+ }
+ #endif
+ 
++#ifdef TURING_REDUCE_SCATTER
++@compute @workgroup_size(32)
++#else
+ @compute @workgroup_size(WG_SIZE)
++#endif
+ fn main(
+     @builtin(local_invocation_id) local_id: vec3<u32>,
+     @builtin(workgroup_id) wg_id: vec3<u32>,
+@@ -118,13 +182,52 @@
+ 
+ #ifdef MMVQ
+     let src1q_idx_base = params.offset_src1 + (src13_idx * params.bs02 * params.broadcast2 + src12_idx) * params.n * (params.k / 32u);
++#ifndef TURING_REDUCE_SCATTER
+     let acc = accumulate_vec_q_dot(thread_id, row_base, src0_batch_offset, src1q_idx_base);
++#endif
+ #else
+     let src1_idx_base = params.offset_src1 + src13_idx * params.stride_13 + src12_idx * params.stride_12;
+     let acc = accumulate_vec_dot(thread_id, row_base, src0_batch_offset, src1_idx_base);
+ #endif
+ 
+-#ifdef USE_SUBGROUP_REDUCTION
++#ifdef TURING_REDUCE_SCATTER
++    // The scheduled group has 32 lanes. WG_SIZE remains the original block
++    // stride, so each dot product visits exactly the same blocks in the same order.
++    let lane = subgroup_invocation_id;
++    var sums: array<f32, 8>;
++#if NUM_COLS == 16
++    var upper: array<f32, 8>;
++#endif
++    for (var wave = 0u; wave < WG_SIZE / 32u; wave++) {
++        let acc = accumulate_vec_q_dot(lane + wave * 32u, row_base, src0_batch_offset, src1q_idx_base);
++        sums[wave] = reduce_columns(acc, lane, 0u);
++#if NUM_COLS == 16
++        upper[wave] = reduce_columns(acc, lane, 8u);
++#endif
++    }
++    let output_idx = lane / LANES_PER_OUTPUT;
++#if NUM_COLS >= 8
++    if (lane % LANES_PER_OUTPUT == 0u && output_idx < params.n * 4u) {
++#else
++    if (lane % LANES_PER_OUTPUT == 0u && output_idx < NUM_COLS * 4u) {
++#endif
++        let col = output_idx / 4u;
++        let row = output_idx % 4u;
++        // Match the cross-subgroup reduction tree. Unused entries remain zero.
++        let even = (sums[0] + sums[4]) + (sums[2] + sums[6]);
++        let odd  = (sums[1] + sums[5]) + (sums[3] + sums[7]);
++        if (row_base + row < params.m) {
++            dst[dst_idx_base + col * params.m + row] = even + odd;
++#if NUM_COLS == 16
++            if (col + 8u < params.n) {
++                let hi_even = (upper[0] + upper[4]) + (upper[2] + upper[6]);
++                let hi_odd  = (upper[1] + upper[5]) + (upper[3] + upper[7]);
++                dst[dst_idx_base + (col + 8u) * params.m + row] = hi_even + hi_odd;
++            }
++#endif
++        }
++    }
++#elif defined(USE_SUBGROUP_REDUCTION)
+     if (num_subgroups == 1u) {
+         for (var col = 0u; col < NUM_COLS; col += 1u) {
+             for (var row = 0u; row < OUTPUTS_PER_WG; row += 1u) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+@@ -357,10 +357,14 @@
+ #if defined(MUL_ACC_Q4_K) || defined(MUL_ACC_Q5_K)
+ #define B_DS_TYPE vec2<f32>
+ fn repack_b_dm(q8_block_idx: u32) -> B_DS_TYPE {
++#if defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q4_K)
++    return unpack2x16float(src1q[q8_block_idx].ds);
++#else
+     return B_DS_TYPE(
+         f32(src1q[q8_block_idx].d),
+         f32(src1q[q8_block_idx].s),
+     );
++#endif
+ }
+ fn get_dm(block_byte_base: u32) -> vec2<f32> {
+     return vec2<f32>(
+@@ -440,12 +444,34 @@
+     let ql_shift = 4u * (sub >> 1u);
+     let qh_shift = 2u * sub;
+ 
++#ifdef TURING_REDUCE_SCATTER
++    // Form the four consecutive packed words before extracting their bit fields.
++    let lo = vec4<u32>(
++        load_u32_at_src0(ql_byte_base + 0u),
++        load_u32_at_src0(ql_byte_base + 4u),
++        load_u32_at_src0(ql_byte_base + 8u),
++        load_u32_at_src0(ql_byte_base + 12u)
++    );
++    let hi = vec4<u32>(
++        load_u32_at_src0(qh_byte_base + 0u),
++        load_u32_at_src0(qh_byte_base + 4u),
++        load_u32_at_src0(qh_byte_base + 8u),
++        load_u32_at_src0(qh_byte_base + 12u)
++    );
++    var res: vec4<u32>;
++    for (var i = 0u; i < 4u; i++) {
++        let ql = (lo[i] >> ql_shift) & 0x0F0F0F0Fu;
++        let qh = (hi[i] >> qh_shift) & 0x03030303u;
++        res[i] = sub_packed_bytes(ql | (qh << 4u), 32u);
++    }
++#else
+     var res: vec4<u32>;
+     for (var i = 0u; i < 4u; i++) {
+         let ql = (load_u32_at_src0(ql_byte_base + 4u * i) >> ql_shift) & 0x0F0F0F0Fu;
+         let qh = (load_u32_at_src0(qh_byte_base + 4u * i) >> qh_shift) & 0x03030303u;
+         res[i] = sub_packed_bytes(ql | (qh << 4u), 32u);
+     }
++#endif
+     return res;
+ }
+ fn repack_b_dm(q8_block_idx: u32) -> B_DS_TYPE {
+@@ -467,6 +493,30 @@
+     let tid = thread_id % THREADS_PER_BLOCK;
+ 
+     for (var block = thread_id / THREADS_PER_BLOCK; block < params.k / BLOCK_SIZE; block += WG_SIZE / THREADS_PER_BLOCK) {
++#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 8
++        // Four weights fit in fewer temporaries than eight or sixteen inputs.
++        // Keep the order of every dot product and its scaling operations.
++        var qa: array<vec4<u32>, OUTPUTS_PER_WG>;
++        var da: array<B_DS_TYPE, OUTPUTS_PER_WG>;
++        var sa: array<B_DS_TYPE, OUTPUTS_PER_WG>;
++        for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++            let output_row = row_base + row;
++            let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
++            qa[row] = repack_a(block_byte_base, tid);
++            da[row] = get_dm(block_byte_base);
++            sa[row] = get_scale_min(block_byte_base, tid);
++        }
++        for (var col = 0u; col < NUM_COLS; col++) {
++            // Excess columns read column zero. Only real columns can store results.
++            let input_col = select(0u, col, col < params.n);
++            let src1q_idx = src1q_idx_base + input_col * (params.k / Q8_BLOCK_SIZE) + (block * BLOCK_SIZE + ELEMS_PER_THREAD * tid) / Q8_BLOCK_SIZE;
++            let b_repacked = repack_b_qs(src1q_idx, tid);
++            let b_ds = repack_b_dm(src1q_idx);
++            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++                let a_repacked = qa[row];
++                let dm = da[row];
++                let scale_min = sa[row];
++#else
+         var b_qs_cols: array<vec4<u32>, NUM_COLS>;
+         var b_ds_cols: array<B_DS_TYPE, NUM_COLS>;
+         for (var col = 0u;col < NUM_COLS;col += 1) {
+@@ -476,7 +526,11 @@
+         }
+         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+             let output_row = row_base + row;
++#ifdef TURING_REDUCE_SCATTER
++            {
++#else
+             if (output_row < params.m) {
++#endif
+                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
+                 let a_repacked = repack_a(block_byte_base, tid);
+                 let dm = get_dm(block_byte_base);
+@@ -486,6 +540,7 @@
+                 for (var col = 0u;col < NUM_COLS;col += 1) {
+                     let b_repacked = b_qs_cols[col];
+                     let b_ds = b_ds_cols[col];
++#endif
+ 
+ #if defined(MUL_ACC_Q2_K)
+                     let scale_q = i32(scale_min.x);
+@@ -521,7 +576,9 @@
+                     acc[col][row] += b_ds * dm * f32(row_sum);
+ #endif // MUL_ACC_Q1_0
+ 
++#if !defined(TURING_REDUCE_SCATTER) || NUM_COLS < 8
+                 }
++#endif
+             }
+         }
+     }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
+@@ -1,3 +1,6 @@
++#ifdef TURING_RMS_HEAD
++enable subgroups;
++#endif
+ #ifdef OVERLAP
+ 
+ @group(0) @binding(0)
+@@ -93,12 +96,18 @@
+     eps: f32
+ };
+ 
++#ifndef TURING_RMS_HEAD
+ var<workgroup> scratch: array<f32, WG_SIZE>;
++#endif
+ 
+ @compute @workgroup_size(WG_SIZE)
+ fn main(@builtin(workgroup_id) wid: vec3<u32>,
+         @builtin(num_workgroups) num_wg: vec3<u32>,
++#ifdef TURING_RMS_HEAD
++        @builtin(subgroup_invocation_id) lane: u32) {
++#else
+         @builtin(local_invocation_id) lid: vec3<u32>) {
++#endif
+ 
+     // one workgroup per row
+     var i = wid.x + wid.y * num_wg.x;
+@@ -113,6 +122,21 @@
+     let i_mul_src_row = params.offset_mul_src + (i3 % params.mul_src_ne3) * params.stride_mul_src3 + (i2 % params.mul_src_ne2) * params.stride_mul_src2 + (i1 % params.mul_src_ne1) * params.stride_mul_src1;
+     let i_dst_row = params.offset_dst + i3 * params.stride_dst3 + i2 * params.stride_dst2 + i1 * params.stride_dst1;
+ 
++#ifdef TURING_RMS_HEAD
++    // Preserve the original tree. Offsets above 64 only added zero.
++    let base = i_rn_src_row + lane;
++    let x0 = pow(rn_src[base],       2.0);
++    let x1 = pow(rn_src[base + 32u], 2.0);
++    let x2 = pow(rn_src[base + 64u], 2.0);
++    let x3 = pow(rn_src[base + 96u], 2.0);
++    var sum = (x0 + x2) + (x1 + x3);
++    sum += subgroupShuffleXor(sum, 16u);
++    sum += subgroupShuffleXor(sum,  8u);
++    sum += subgroupShuffleXor(sum,  4u);
++    sum += subgroupShuffleXor(sum,  2u);
++    sum += subgroupShuffleXor(sum,  1u);
++    sum = subgroupShuffle(sum, 0u);
++#else
+     let elems = (params.ne0 + WG_SIZE - 1) / WG_SIZE;
+ 
+     var sum = 0.0f;
+@@ -142,15 +166,22 @@
+         workgroupBarrier();
+     }
+     sum = scratch[0];
++#endif
+ 
+     let scale = 1.0/sqrt(sum/f32(params.ne0) + params.eps);
+ 
++#ifdef TURING_RMS_HEAD
++    for (var col = lane; col < 128u; col += WG_SIZE) {
++#else
+     col = lid.x;
+     for (var j: u32 = 0; j < elems; j++) {
+         if (col >= params.ne0) {
+             break;
+         }
++#endif
+         update(i_rn_src_row + col, i_dst_row + col, scale, i_mul_src_row + col % params.mul_src_ne0);
++#ifndef TURING_RMS_HEAD
+         col += WG_SIZE;
++#endif
+     }
+ }

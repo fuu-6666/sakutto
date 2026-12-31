@@ -6,7 +6,10 @@ import {
   renderPthreadScript,
   renderWorkerScript,
 } from '../scripts/wllama/artifacts';
-import { assertWave64ProbePlacement } from '../scripts/wllama/webgpu-patch';
+import {
+  assertShaderConditionals,
+  assertWave64ProbePlacement,
+} from '../scripts/wllama/webgpu-patch';
 
 const GLUE =
   'var Module=typeof Module!="undefined"?Module:{};var ENVIRONMENT_IS_PTHREAD=false;var mainScriptUrlOrBlob="/wllama-pthread.js";';
@@ -433,6 +436,179 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
 
     const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
     expect(build).toContain('slot.mem.seq_cp(best_other->id, slot.id, 0, best_common);');
+  });
+
+  it('rejects broken conditionals before embedding WGSL templates in the runtime', () => {
+    const check = (source: string) => assertShaderConditionals('test.tmpl', source);
+    const inner = '#ifdef A\n#ifndef B\n#elif C\n#else\n#endif\n';
+    expect(() => check(inner + '#endif // A')).not.toThrow();
+    expect(() => check(inner)).toThrow('test.tmpl: missing #endif');
+    expect(() => check('#endif')).toThrow('unexpected #endif');
+    expect(() => check('#if A\n#else\n#else\n#endif')).toThrow('unexpected #else');
+    expect(() => check('#if A\n#else\n#elif B\n#endif')).toThrow('unexpected #elif');
+  });
+
+  describe('NVIDIA Turing wave32', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0028-webgpu-turing.patch', import.meta.url),
+      'utf8',
+    );
+
+    it('keeps the direct V reduction on masked f16 Turing wave32 heads', () => {
+      expect(patch).toContain(
+        'vendor == "nvidia" && architecture == "turing" && caps.supports_subgroups',
+      );
+      expect(patch).toContain('caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32');
+      expect(patch).toContain('ggml_webgpu_is_turing_wave32(context) && kv_tile == 32');
+      expect(patch).toContain('wg_size = std::min(wg_size, kv_tile)');
+      expect(patch).toContain('ggml_webgpu_is_turing_wave32(context) && key.common.has_mask');
+      expect(patch).toContain('key.common.v_direct && key.common.v_type == GGML_TYPE_F16');
+      expect(patch).toContain('!kv_overlap && d_split == 4');
+      expect(patch).toContain(
+        'decisions.kv_tile == 32 && key.common.head_dim_v == decisions.wg_size * 4',
+      );
+      expect(patch).toContain('if (kv_tile + idx < params.seq_len_kv)');
+      expect(patch).toContain('((accum[0] + accum[4]) + (accum[2] + accum[6]))');
+      expect(patch).toContain('((accum[1] + accum[5]) + (accum[3] + accum[7]))');
+      const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
+      expect(build).toContain('ggml_webgpu_is_turing_wave32(context)');
+      expect(build).toContain('#ifdef TURING_PV');
+      expect(patch).toContain('key.common.v_type == GGML_TYPE_F16 && !kv_overlap');
+      expect(patch).toContain('key.common.head_dim_v == context.max_subgroup_size * 4');
+      expect(patch).toContain('let v4 = V[v_idx >> 2u];');
+      expect(build).toContain('#ifdef TURING_TILE_V');
+    });
+
+    it('limits the Turing reduction to complete wave32 subgroups and checks the tail', () => {
+      expect(
+        patch.match(/^\+ +shader_lib_ctx\.architecture += ctx->global_ctx->architecture;$/gm),
+      ).toHaveLength(2);
+      expect(patch).toContain('key.use_mmvq && ggml_webgpu_is_turing_wave32(context)');
+      expect(patch).toContain('key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K');
+      expect(patch).toContain('key.wg_size > 32 && key.wg_size <= 256 && key.wg_size % 32 == 0');
+      expect(patch).toContain('key.num_cols >= 1 && key.num_cols <= 16');
+      expect(patch).toContain('decisions->wg_size        = key.turing_mmvq ? 32u : wg_size');
+      expect(patch).toContain('wave < WG_SIZE / 32u');
+      expect(patch).toContain('accumulate_vec_q_dot(lane + wave * 32u, row_base');
+      expect(patch).toContain('subgroupShuffleXor(select(b, a, high), bit)');
+      expect(patch).toContain('i < min(u32(NUM_COLS), 8u); i++');
+      expect(patch).toContain('output_idx < NUM_COLS * 4u');
+      expect(patch).toContain('(sums[0] + sums[4]) + (sums[2] + sums[6])');
+      expect(patch).toContain('(sums[1] + sums[5]) + (sums[3] + sums[7])');
+      expect(patch).toContain('if (row_base + row < params.m)');
+      expect(patch.match(/^\+#elif defined\(USE_SUBGROUP_REDUCTION\)$/gm)).toHaveLength(2);
+      const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
+      expect(build).toContain('#ifdef TURING_REDUCE_SCATTER');
+    });
+
+    it('reads four adjacent words of each Q6_K field with the two-byte alignment helper', () => {
+      for (const part of ['ql', 'qh']) {
+        for (const offset of [0, 4, 8, 12]) {
+          expect(patch).toContain(`load_u32_at_src0(${part}_byte_base + ${String(offset)}u)`);
+        }
+      }
+      expect(patch).toContain('let ql = (lo[i] >> ql_shift) & 0x0F0F0F0Fu;');
+      expect(patch).toContain('let qh = (hi[i] >> qh_shift) & 0x03030303u;');
+    });
+
+    it('keeps checked and full-row MMVQ pipelines separate in the cache', () => {
+      expect(patch).toContain(
+        'WEBGPU_MUL_MAT_VEC_K_Q_OUTPUTS_PER_WG == 4 && context.dst->ne[0] % 4 == 0',
+      );
+      expect(patch).toContain('turing_mmvq == other.turing_mmvq');
+      expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.turing_mmvq)');
+      expect(patch).toMatch(
+        /key\.turing_mmvq = key\.use_mmvq[\s\S]*mul_mat_vec_pipelines\.find\(key\)/,
+      );
+      expect(patch).toContain('if (output_row < params.m)');
+    });
+
+    it('batches eligible two-dimensional MMVQ inputs and keeps one tail', () => {
+      expect(patch).toContain(
+        'ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities)',
+      );
+      expect(patch).toContain('src0->ne[0] > 32 * 16 && dst->ne[0] % 4 == 0');
+      expect(patch).toContain('std::min<uint32_t>(16, (uint32_t) dst->ne[1]) : 4');
+      expect(patch).toContain('columns, batches, 0, dispatches');
+      expect(patch).toContain('rest, 1, batches * columns, dispatches');
+      expect(patch).toContain('get_mul_mat_vec_pipeline(shader_lib_ctx, false, true)');
+      expect(patch).toContain('get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap, use_mmvq)');
+      expect(patch).toContain('defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q6_K)');
+      expect(patch).toContain('(byte_offset & 2u) != 0u');
+    });
+
+    it('reduces a disjoint four-way RMS head with the same half-stride tree', () => {
+      expect(patch).toContain(
+        'turing_wave32 && context.max_wg_size == 1024 && context.dst->ne[0] == 4 * 32',
+      );
+      expect(patch).toContain('!key.inplace && !key.overlap && !key.src_overlap');
+      expect(patch).toContain('turing_head == other.turing_head');
+      expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.turing_head)');
+      expect(patch).toContain('key.turing_head ? 32u : context.max_wg_size');
+      expect(patch).toContain('var sum = (x0 + x2) + (x1 + x3);');
+      expect(patch).toContain('sum = subgroupShuffle(sum, 0u);');
+      expect(patch).toContain('for (var col = lane; col < 128u; col += WG_SIZE)');
+      const offsets = [...patch.matchAll(/sum \+= subgroupShuffleXor\(sum, +([0-9]+)u\);/g)];
+      expect(offsets.map((match) => Number(match[1]))).toEqual([16, 8, 4, 2, 1]);
+    });
+
+    it('uses a shared pipeline without accessing a column beyond the end of a batch', () => {
+      expect(patch).toMatch(
+        /if \(key\.turing_mmvq && key\.num_cols >= 3\) \{\s*\+\s*key\.num_cols = key\.num_cols > 8 \? 16 : 8;/,
+      );
+      expect(patch).toContain('#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 8');
+      expect(patch).toContain('let input_col = select(0u, col, col < params.n);');
+      expect(patch).toContain('src1q_idx_base + input_col * (params.k / Q8_BLOCK_SIZE)');
+      expect(patch).toContain('output_idx < params.n * 4u');
+      expect(patch).toContain('upper[wave] = reduce_columns(acc, lane, 8u);');
+      expect(patch).toContain('if (col + 8u < params.n)');
+      expect(patch).toContain(
+        'dst[dst_idx_base + (col + 8u) * params.m + row] = hi_even + hi_odd;',
+      );
+      expect(patch).toContain('dst[dst_idx_base + col * params.m + row] = even + odd;');
+    });
+
+    it('loads four rows before the input columns and leaves the Q8_1 layout intact', () => {
+      expect(patch).toContain('qa[row] = repack_a(block_byte_base, tid);');
+      expect(patch).toContain('da[row] = get_dm(block_byte_base);');
+      expect(patch).toContain('sa[row] = get_scale_min(block_byte_base, tid);');
+      expect(patch.indexOf('let b_repacked = repack_b_qs(src1q_idx, tid);')).toBeGreaterThan(
+        patch.indexOf('qa[row] = repack_a(block_byte_base, tid);'),
+      );
+      expect(patch).toContain('defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q4_K)');
+      expect(patch).toContain('return unpack2x16float(src1q[q8_block_idx].ds);');
+      expect(patch).toContain('qs: array<u32, 8>');
+    });
+
+    it('preserves score positions and probability order on masked F16 attention', () => {
+      expect(patch).toContain('key.common.k_direct && key.common.k_type == GGML_TYPE_F16');
+      expect(patch).toContain('key.common.v_direct && key.common.v_type == GGML_TYPE_F16');
+      expect(patch).toContain('decisions.kv_tile == 32');
+      expect(patch).toContain('has_bias || bitcast<u32>(mask_value) != 0xff800000u');
+      expect(patch).toContain(
+        'let live_idx = countOneBits(valid_bits & ((1u << sg_inv_id) - 1u));',
+      );
+      expect(patch).toContain('let kv_idx = k_lane[pos];');
+      expect(patch).toContain('let kv_valid = pos < live_count;');
+      expect(patch).toContain('accum[idx % 8u] += inter_shmem[idx]');
+      expect(patch).toContain('decisions.kv_tile <= 2 * context.max_subgroup_size');
+      expect(patch).toContain('decisions.wg_size == decisions.q_tile * context.max_subgroup_size');
+      expect(patch).toContain('k_live[kv_local / 32u] & (1u << (kv_local % 32u))');
+      expect(patch).toContain('if (f16(p) != 0.0h)');
+      expect(patch).toContain('let kv_local = half_idx * 32u + countTrailingZeros(bits);');
+      expect(patch).toContain('local_sum += p;');
+    });
+
+    it('keeps the split width in the attention pipeline key for the striped reduction', () => {
+      expect(patch).toContain('key.head_dim_v == 4 * 32 && key.wg_size == 32 * 32');
+      expect(patch).toContain('striped ? 4 * 32 : key.wg_size');
+      expect(patch).toContain('let weight = subgroupShuffle(ms, i);');
+      expect(patch).toContain('let i = batch + j * 4u;');
+      expect(patch).toContain('let dst_base = subgroup_id * 8u + col;');
+      expect(patch).toContain('total += subgroupShuffleXor(total, 16u);');
+      expect(patch).toContain('total += subgroupShuffleXor(total, 8u);');
+      expect(patch).toContain('dst[(row_base >> 2u) + dst_base] = total * inv_s;');
+    });
   });
 
   it('orders quantized mat-vec batches by output row without changing their work', () => {

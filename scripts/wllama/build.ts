@@ -5,7 +5,7 @@ import { emitArtifacts, type BuildInputs } from './artifacts.ts';
 import { buildWasm, emsdkTag } from './docker.ts';
 import { LLAMA_CPP_COMMIT, WLLAMA_COMMIT, WLLAMA_REPOSITORY } from './pins.ts';
 import { exists, log, readText, run, sha256 } from './support.ts';
-import { assertWave64ProbePlacement } from './webgpu-patch.ts';
+import { assertShaderConditionals, assertWave64ProbePlacement } from './webgpu-patch.ts';
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const VENDOR_DIR = join(ROOT_DIR, 'vendor', 'wllama');
@@ -45,6 +45,34 @@ const PATCH_MARKERS: ReadonlyArray<readonly [string, string]> = [
     'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl',
     'let batch_idx = wg_linear % total_batches;',
   ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp',
+    'ggml_webgpu_is_turing_wave32(context)',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl', '#ifdef TURING_REDUCE_SCATTER'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl',
+    'let input_col = select(0u, col, col < params.n);',
+  ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl',
+    'defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q6_K)',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl', '#ifdef TURING_PV'],
+  ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl', '#ifdef TURING_TILE_V'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_staging.tmpl',
+    '#ifdef TURING_SPARSE_TILE',
+  ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_reduce.wgsl',
+    '#ifdef TURING_REDUCE_8',
+  ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl',
+    'load_u32_at_src0(ql_byte_base + 12u)',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl', '#ifdef TURING_RMS_HEAD'],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: device ready'],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu_try_request_device'],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: device features:'],
@@ -251,6 +279,9 @@ async function applyPatches(): Promise<void> {
 
   for (const [file, marker] of PATCH_MARKERS) {
     const contents = await readText(join(CHECKOUT_DIR, file));
+    if (file.endsWith('.wgsl') || file.endsWith('.tmpl')) {
+      assertShaderConditionals(file, contents);
+    }
     if (!contents.includes(marker)) {
       throw new Error(
         `${file} does not contain the expected patched code (${marker}). Review the patches against the pinned source.`,

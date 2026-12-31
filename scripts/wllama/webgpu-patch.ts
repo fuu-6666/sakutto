@@ -1,3 +1,22 @@
+/** Includes are expanded before GPU-specific directives. A missing #endif in
+ * one template can silently change how the next template is processed. */
+export function assertShaderConditionals(file: string, source: string): void {
+  const stack: boolean[] = [];
+  for (const line of source.split('\n')) {
+    const directive = /^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b/.exec(line)?.[1];
+    if (!directive) continue;
+    if (directive.startsWith('if')) {
+      stack.push(false);
+    } else if (directive === 'endif') {
+      if (stack.pop() === undefined) throw new Error(`${file}: unexpected #endif`);
+    } else {
+      if (!stack.length || stack.at(-1)) throw new Error(`${file}: unexpected #${directive}`);
+      if (directive === 'else') stack[stack.length - 1] = true;
+    }
+  }
+  if (stack.length) throw new Error(`${file}: missing #endif`);
+}
+
 /**
  * The 0009 wave64 patch closes `ggml_webgpu_disable_subgroups` with an added
  * `}`, then inserts the f16/subgroup probe helpers. The original `}` after

@@ -921,6 +921,85 @@ output text.
 - Firefox, the CPU tier, non-NVIDIA GPUs, and the compat build. The order depends on GPU cache
   behavior, so the size of the effect can differ by adapter.
 
+## Turing WebGPU reductions and attention
+
+`0028-webgpu-turing.patch` specializes the NVIDIA Turing path when subgroups are enabled
+and both reported subgroup size limits are 32. The original WebGPU capability checks and
+correctness probes still run. Other adapters and the CPU path keep their existing kernels.
+
+### Quantized matrix-vector products
+
+The backend checks MMVQ eligibility on the original tensors and passes the decision
+into pipeline selection. A two-dimensional product can have several batches in its
+internal view. Each dispatch handles up to sixteen columns per batch for Q4_K and
+Q6_K, in the output-row-first order from patch 0024. For the wider shaders, each
+lane unpacks four rows of weights before reading one input column at a time.
+Q4_K uses both adjacent half-precision fields of each Q8_1 input record and reads
+them together as a 32-bit word. The record still occupies 36 bytes.
+
+One and two columns have dedicated shaders. Batches of three through eight use the
+eight-column shader. Batches of nine through sixteen use a sixteen-column shader.
+This limits how many programs must compile during the first translation. The uniform
+`params.n` holds the number of real columns. The last dispatch uses that width for
+addressing. Excess lanes read column zero and cannot write to the output. The upper
+eight columns have their own partial sums and store bound. The replay tests put
+sentinels on both sides of the output to check both bounds.
+
+One workgroup of 32 lanes handles four output rows. The row stride chosen by patch 0010
+remains in `WG_SIZE`. Each lane visits the original subgroups in order and processes the
+same weight blocks as the corresponding lane in each subgroup. Each shuffle exchanges
+only the partial sums its partner still needs. The lane then combines the subgroup totals
+with the 4, 2, 1 reduction tree observed on the test adapter. This avoids a workgroup
+barrier and the shared array used for the second reduction. A single reduction over the
+whole row in a different order changed some translations during testing.
+
+The specialization requires two to eight complete subgroups in the original shader and
+a row count divisible by four. The cache key distinguishes it from pipelines with a
+checked final row group. For Q6_K the 210-byte block layout puts packed words on either
+a word boundary or a half-word boundary. Only this shader uses the two-case load.
+For each Q6_K field, a lane loads four consecutive words before extracting the
+bits. The byte offsets and dot products remain unchanged.
+
+### Flash attention
+
+The vector mask classifier uses 32 threads for a tile of 32 entries, shortening the
+serial min/max scan. In the masked vector shader with a direct f16 V buffer and a four-way
+split, each lane reads four adjacent V elements and combines eight partial sums in the
+original order. The masked tile shader stages K and reads V directly. Both V changes
+require separate K and V bindings and a head that fits one vector of four per lane.
+
+When both heads are 128 elements wide and use f16, the vector path packs the indices
+of eligible keys into a 32-entry list. It scatters each score back to its original
+position before softmax. Only negative infinity can remove a key. With attention
+bias enabled the vector path keeps every key. For a tile of at most 64 keys, one
+subgroup per query row builds a pair of bit masks. The workgroup stages the union
+of the keys needed by the active rows.
+
+The value pass skips zero probabilities in increasing index order, using the same
+precision as the original probability buffer. A dense mask uses the original
+linear read order once more than half the weights are nonzero. The softmax
+denominator retains its full precision. The split reduction for 128-element f32
+outputs uses four subgroups of 32 lanes if the original workgroup had 1,024 lanes.
+Each subgroup reads eight adjacent vectors at once and preserves the observed
+order for summing up to 32 partial outputs.
+
+### Fused RMS normalization and multiplication
+
+A separate pipeline handles 128-element rows with disjoint bindings on a device
+whose original workgroup is 1,024 threads. The workgroup still owns one row.
+Each lane processes four elements, pairing elements 64 and then 32 positions
+apart. Five subgroup shuffles complete the tree, and lane zero broadcasts the
+sum. The pipeline key includes this decision. In-place and overlapping buffers
+and other widths keep the general shader.
+
+### How the test page was made
+
+Start with `bench/pages/huge-1200-blocks.html` at `19baabb86d` with LF line endings.
+Remove the range from the opening tag of section `sec-39` up to, but excluding, the
+closing tag of `main`. Redirect the links for sections 50 and 100 to 19 and 38. The
+result has 457 prose blocks, 39 headings and four menu items. Its SHA-256 is
+`b92a01670972820111639028eba9f314f14fd1dab18d2f5621085e58baa03cf6`.
+
 ## Compatibility builds
 
 `needCompat()` (missing JSPI or memory64) selects the compat files automatically. The compat build
