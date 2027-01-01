@@ -12,6 +12,7 @@ import {
   type SakuttoTranslationEngineOptions,
 } from '@sakutto/core/engine/in-browser/engine';
 import type { LlamaRuntime } from './runtime';
+import { startupScheduler } from './startup-history';
 
 export interface LoadedRuntime {
   runtime: LlamaRuntime;
@@ -173,7 +174,9 @@ export class LazyInBrowserEngine implements IdentifiedEngine {
     await this.recovery;
     const loaded = await this.options.loadRuntime(signal);
 
+    const startup = startupScheduler(loaded.runtime);
     return new SakuttoTranslationEngine(loaded.runtime, {
+      ...(startup ? { scheduler: startup } : {}),
       contextTokens: Math.floor(loaded.selection.nCtx / Math.max(1, loaded.selection.nParallel)),
       ...(this.options.config ? { config: this.options.config } : {}),
       ...(this.options.loadRetryRuntime ? { loadRetryRuntime: this.options.loadRetryRuntime } : {}),

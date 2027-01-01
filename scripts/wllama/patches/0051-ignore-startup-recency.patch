@@ -1,0 +1,46 @@
+Keep startup work out of LRU history for opted-in four-way WebGPU translations.
+
+The selection algorithm is unchanged. The client marks completions only
+until its first translation job starts. A completed bootstrap request still
+releases its slot and clears its context, without touching the LRU clock.
+Normal, cached and chat requests retain the default behavior.
+
+diff --git a/cpp/wllama-context.h b/cpp/wllama-context.h
+--- a/cpp/wllama-context.h
++++ b/cpp/wllama-context.h
+@@ -322,6 +322,8 @@
+           meta->logit_bias_eog,
+           body);
+       task.params.res_type = res_type;
++      task.sakutto_startup = !is_chat && params.n_parallel == 4 && params.n_gpu_layers > 0 &&
++          !task.params.cache_prompt && body.value("sakutto_startup", false);
+       task.cli_prompt = prompt;
+       task.cli_files = files;
+       task.cli = true;
+
+diff --git a/llama.cpp/tools/server/server-task.h b/llama.cpp/tools/server/server-task.h
+--- a/llama.cpp/tools/server/server-task.h
++++ b/llama.cpp/tools/server/server-task.h
+@@ -143,6 +143,7 @@
+     // used by SERVER_TASK_TYPE_CANCEL
+     int id_target = -1;
+     int id_slot   = -1;
++    bool sakutto_startup = false;
+ 
+     // used by parallel sampling (multiple completions from same prompt)
+     int id_parent  = -1;
+
+diff --git a/llama.cpp/tools/server/server-context.cpp b/llama.cpp/tools/server/server-context.cpp
+--- a/llama.cpp/tools/server/server-context.cpp
++++ b/llama.cpp/tools/server/server-context.cpp
+@@ -589,7 +589,9 @@
+ 
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+-            t_last_used = ggml_time_us();
++            if (!task->sakutto_startup) {
++                t_last_used = ggml_time_us();
++            }
+ 
+             state = SLOT_STATE_IDLE;
+ 

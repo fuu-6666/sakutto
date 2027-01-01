@@ -55,6 +55,7 @@ import {
   type BackendSelection,
 } from '@sakutto/core/engine/in-browser/backend';
 import { SakuttoTranslationEngine } from '@sakutto/core/engine/in-browser/engine';
+import { useApplePageOrder } from '../in-browser/apple-order';
 import { LazyInBrowserEngine } from '../in-browser/lazy-engine';
 import {
   WEBGPU_LOAD_MAX_MS,
@@ -712,12 +713,17 @@ export class EngineHost {
     const selectionState = { current: selection };
     // A soft negative probe (empty iframe, transient timeout) must not stay cached through
     // the first GPU load. Hard failures (no navigator.gpu, confirmed no f16) stay cached.
-    const firstProbeCanRetry = !isHardWebGpuFailure(lastWebGpuAdapterInfo());
+    const adapter = lastWebGpuAdapterInfo();
+    const firstProbeCanRetry = !isHardWebGpuFailure(adapter);
+    // The capability probe can be reset immediately before loading. Keep
+    // this session's successful device check only until a device loss.
+    let orderGpu = adapter?.present ? adapter.diagnostic : undefined;
     const autoOrGpu = tier === 'auto' || tier === 'g';
     let probeResetForLoad = false;
     const manager = new ModelManager({
       store,
-      createRuntime: createWllamaRuntime,
+      createRuntime: (file, chosen, id) =>
+        createWllamaRuntime(file, chosen, useApplePageOrder(id, chosen, orderGpu)),
       onStatus: (status) => this.publishModelStatus(status),
     });
     this.folderSession = new SharedFolderSession(store, manager);
@@ -801,6 +807,7 @@ export class EngineHost {
     const loadRetryRuntime = (signal: AbortSignal): Promise<LlamaRuntime | null> =>
       cpuRetry.load(signal);
     const onGpuLost = async (reason: 'lost' | 'degenerate' = 'lost'): Promise<void> => {
+      orderGpu = undefined;
       clearCachedWebGpuProbe();
       clearWarmupVerified();
       if (reason === 'degenerate') {
