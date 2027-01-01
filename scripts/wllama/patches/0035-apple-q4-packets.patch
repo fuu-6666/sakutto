@@ -1,0 +1,89 @@
+Read Q4_K header and payload packets in aligned 16-byte units.
+
+Keep the existing 144-byte block layout, lane assignment and floating
+point accumulation order. Specialize the ordered multi-column Apple
+kernel. Both conditions are already part of the pipeline cache key.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2212,6 +2212,12 @@
+         }
+         if (key.apple_vec4) {
+             defines.push_back("APPLE_K_VEC4");
++            // Q4_K uses 144-byte blocks. All offsets/strides are expressed
++            // in blocks, so each header and payload packet is 16-byte aligned.
++            if (key.apple_serial_groups && key.src0_type == GGML_TYPE_Q4_K) {
++                defines.push_back("APPLE_Q4_PACKETS");
++                variant += "_q4pack";
++            }
+             variant += "_av4";
+         }
+         if (wg_size != WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -12,7 +12,9 @@
+ #define SRC1 merged_src
+ #endif
+ 
++#ifndef APPLE_Q4_PACKETS
+ #define DECLARE_BYTE_LOADERS_SRC0
++#endif
+ #include "common_decls.tmpl"
+ 
+ #ifdef MMVQ
+@@ -48,7 +50,11 @@
+ @group(0) @binding(0) var<storage, read_write> merged_src: array<SRC0_TYPE>;
+ #define DST_BINDING 1
+ #else
++#ifdef APPLE_Q4_PACKETS
++@group(0) @binding(0) var<storage, read_write> src0: array<vec4<u32>>;
++#else
+ @group(0) @binding(0) var<storage, read_write> src0: array<SRC0_TYPE>;
++#endif
+ #ifdef APPLE_K_VEC4
+ @group(0) @binding(1) var<storage, read_write> src1: array<vec4<f32>>;
+ #else
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+@@ -651,6 +651,15 @@
+             if (output_row < params.m) {
+                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
+ 
++#ifdef APPLE_Q4_PACKETS
++                let h = src0[block_byte_base / 16u];
++                let factors = unpack2x16float(h.x);
++                let d = factors.x;
++                let dmin = factors.y;
++                let sc0 = (h.y >> (16u * im)) & 65535u;
++                let sc2 = (h.z >> (16u * im)) & 65535u;
++                let sc4 = (h.w >> (16u * im)) & 65535u;
++#else
+                 let d = f32(load_f16_at_src0(block_byte_base + 0u));
+                 let dmin = f32(load_f16_at_src0(block_byte_base + 2u));
+ 
+@@ -660,6 +669,7 @@
+                 let sc2 = select(sc2_u32 & 0xFFFFu, sc2_u32 >> 16u, (sc2_byte & 2u) != 0u);
+                 let sc4_u32 = load_u32_at_src0_aligned(block_byte_base + sc4_byte);
+                 let sc4 = select(sc4_u32 & 0xFFFFu, sc4_u32 >> 16u, (sc4_byte & 2u) != 0u);
++#endif
+ 
+                 let sc16_0 = sc0 & 0x3F3Fu;
+                 let sc16_1 = sc2 & 0x3F3Fu;
+@@ -675,8 +685,14 @@
+                 let min2 = f32(sc16_3 & 0xFFu);
+                 let min3 = f32((sc16_3 >> 8u) & 0xFFu);
+ 
++#ifdef APPLE_Q4_PACKETS
++                let ibase = (block_byte_base + q_offset) / 16u;
++                let q1_u32 = src0[ibase + 1u][q_offset / 4u % 4u];
++                let q2_u32 = src0[ibase + 5u][q_offset / 4u % 4u];
++#else
+                 let q1_u32 = load_u32_at_src0_aligned(block_byte_base + 16u + q_offset);
+                 let q2_u32 = load_u32_at_src0_aligned(block_byte_base + 80u + q_offset);
++#endif
+ 
+                 for (var col = 0u;col < NUM_COLS;col += 1) {
+                     var dot = vec4<f32>(0.0, 0.0, 0.0, 0.0);

@@ -1,0 +1,160 @@
+Process separate groups of Q4_K output rows in the two halves of a subgroup.
+
+Use all 32 lanes for the same number of original products. Preserve the
+adjacent-pair addition order seen on the measured Apple GPU. The dispatch
+guard only accepts aligned, dense, complete output tiles from the measured
+single-batch shapes. Any other layout retains the previous path.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -994,6 +994,7 @@
+     uint32_t  num_cols;
+     bool      use_mmvq;
+     bool      src_overlap;
++    bool      apple_q4_teams;
+     bool      apple_serial_groups;
+     bool      apple_vec4;
+     uint32_t  wg_size;
+@@ -1001,6 +1002,7 @@
+     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
++               apple_q4_teams == other.apple_q4_teams &&
+                apple_serial_groups == other.apple_serial_groups &&
+                apple_vec4 == other.apple_vec4 &&
+                wg_size == other.wg_size;
+@@ -1016,6 +1018,7 @@
+         ggml_webgpu_hash_combine(seed, key.num_cols);
+         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_q4_teams);
+         ggml_webgpu_hash_combine(seed, key.apple_serial_groups);
+         ggml_webgpu_hash_combine(seed, key.apple_vec4);
+         ggml_webgpu_hash_combine(seed, key.wg_size);
+@@ -2097,6 +2100,21 @@
+             }
+         }
+ 
++        // Only the measured Q4_K matrices have integral row tiles and fit a 1D dispatch.
++        if (key.apple_serial_groups && key.apple_vec4 && key.num_cols >= 2 && key.src0_type == GGML_TYPE_Q4_K) {
++            const auto * w = context.src0;
++            const auto * x = context.src1;
++            const auto * y = context.dst;
++            const auto k = w->ne[0];
++            const auto m = w->ne[1];
++            const bool supported = (k == 1536 && (m == 2304 || m == 12288)) || ((k == 2048 || k == 6144) && m == 1536);
++            key.apple_q4_teams = supported && (key.num_cols == 2 || key.num_cols == 3 || key.num_cols == 4) && x->nb[0] == sizeof(float) && y->type == GGML_TYPE_F32 && y->ne[0] == m &&
++                x->ne[0] == k && x->ne[1] == y->ne[1] && w->ne[2] == 1 && w->ne[3] == 1 &&
++                x->ne[2] == 1 && x->ne[3] == 1 && y->ne[2] == 1 && y->ne[3] == 1 &&
++                w->nb[0] == 144 && w->nb[1] == w->nb[0] * (k / 256) &&
++                x->nb[1] == sizeof(float) * k && y->nb[0] == sizeof(float) && y->nb[1] == sizeof(float) * m;
++        }
++
+         auto it = mul_mat_vec_pipelines.find(key);
+         if (it != mul_mat_vec_pipelines.end()) {
+             return it->second;
+@@ -2240,6 +2258,10 @@
+             }
+             variant += "_av4";
+         }
++        if (key.apple_q4_teams) {
++            outputs_per_wg = key.num_cols == 2 ? 8 : key.num_cols == 3 ? 6 : 4;
++            variant += "_pair4";
++        }
+         if (wg_size != WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+             variant += "_wg" + std::to_string(wg_size);
+         }
+@@ -2250,7 +2272,20 @@
+         }
+ 
+         defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+-        defines.push_back(std::string("OUTPUTS_PER_WG=") + std::to_string(outputs_per_wg));
++        if (key.apple_q4_teams) {
++            // Host dispatch counts both halves. The inner loop needs the number
++            // of outputs held by a single lane, half of the full output tile.
++            defines.push_back("APPLE_PAIR_TILE=" + std::to_string(outputs_per_wg) + "u");
++            defines.push_back("APPLE_HALF_ROWS=" + std::to_string(outputs_per_wg / 2) + "u");
++            defines.push_back("OUTPUTS_PER_WG=" + std::to_string(outputs_per_wg / 2));
++            if (wg_size == 96) {
++                defines.push_back("APPLE_PAIR_THREE");
++            } else if (wg_size == 256) {
++                defines.push_back("APPLE_PAIR_EIGHT");
++            }
++        } else {
++            defines.push_back(std::string("OUTPUTS_PER_WG=") + std::to_string(outputs_per_wg));
++        }
+         defines.push_back(context.supports_subgroups ? "USE_SUBGROUP_REDUCTION" : "USE_WORKGROUP_REDUCTION");
+         variant += context.supports_subgroups ? "_sg_reduce" : "_wg_reduce";
+         if (key.vectorized) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -81,6 +81,62 @@
+ }
+ #endif
+ 
++#ifdef APPLE_PAIR_TILE
++// One 32-lane subgroup contains two independent sets of 16 lanes.
++// Accumulate each half of every original subgroup separately. Preserve
++// the adjacent-pair reduction observed on the target Apple GPU.
++@compute @workgroup_size(32)
++fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32) {
++    let l = lane % 16u;
++    let row0 = group.x * APPLE_PAIR_TILE + (lane / 16u) * APPLE_HALF_ROWS;
++    var partial: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
++    for (var g = 0u; g < APPLE_SERIAL_GROUPS; g++) {
++        var left: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
++        for (var p = 0u; p < 2u; p++) {
++            let x = accumulate_vec_dot(l + 16u * p + g * 32u, row0, params.offset_src0, params.offset_src1);
++            for (var col = 0u; col < NUM_COLS; col++) {
++                for (var row = 0u; row < APPLE_HALF_ROWS; row++) {
++                    var z = x[col][row];
++                    z += subgroupShuffleXor(z, 1u);
++                    z += subgroupShuffleXor(z, 2u);
++                    z += subgroupShuffleXor(z, 4u);
++                    z += subgroupShuffleXor(z, 8u);
++                    if ((p & 1u) == 0u) {
++                        left[col][row] = z;
++                    } else {
++#ifdef APPLE_PAIR_THREE
++                        if (g == 0u) {
++                            partial[col][row] = (left[col][row] + z);
++                        } else {
++                            partial[col][row] += (left[col][row] + z);
++                        }
++#else
++                        if (l == g) {
++                            partial[col][row] = (left[col][row] + z);
++                        }
++#endif
++                    }
++                }
++            }
++        }
++    }
++    for (var col = 0u; col < NUM_COLS; col++) {
++        for (var row = 0u; row < APPLE_HALF_ROWS; row++) {
++            var y = partial[col][row];
++#ifndef APPLE_PAIR_THREE
++            y += subgroupShuffleXor(y, 1u);
++            y += subgroupShuffleXor(y, 2u);
++#ifdef APPLE_PAIR_EIGHT
++            y += subgroupShuffleXor(y, 4u);
++#endif
++#endif
++            if (l == 0u) {
++                dst[params.offset_dst + row0 + row + col * params.m] = y;
++            }
++        }
++    }
++}
++#else
+ #ifdef APPLE_SERIAL_GROUPS
+ @compute @workgroup_size(32)
+ #else
+@@ -229,3 +285,4 @@
+     }
+ #endif
+ }
++#endif

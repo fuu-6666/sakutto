@@ -1,0 +1,129 @@
+Preserve the original FP32 partial sums in an Apple subgroup.
+
+Keep the block stride for each row, both subgroup reductions and the
+order of operations in the Q4_K and Q6_K inner products. Reuse lanes
+serially for complete 32-lane groups. No early exit or workgroup
+memory transfer is needed. Retain the stock path for all other devices.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -986,12 +986,14 @@
+     uint32_t  num_cols;
+     bool      use_mmvq;
+     bool      src_overlap;
++    bool      apple_serial_groups;
+     bool      apple_vec4;
+     uint32_t  wg_size;
+ 
+     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
++               apple_serial_groups == other.apple_serial_groups &&
+                apple_vec4 == other.apple_vec4 &&
+                wg_size == other.wg_size;
+     }
+@@ -1006,6 +1008,7 @@
+         ggml_webgpu_hash_combine(seed, key.num_cols);
+         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_serial_groups);
+         ggml_webgpu_hash_combine(seed, key.apple_vec4);
+         ggml_webgpu_hash_combine(seed, key.wg_size);
+         return seed;
+@@ -2070,10 +2073,10 @@
+             if (k == 1536 || k == 2048) {
+                 key.wg_size = static_cast<uint32_t>(k / 16);
+             }
+-            // One subgroup handles all blocks, with no cross-subgroup barrier.
++            // Reproduce the original 32-lane partial sums without a workgroup barrier.
+             if (!key.src_overlap && key.src1_type == GGML_TYPE_F32 && key.num_cols >= 1 && key.num_cols <= 4 &&
+                 (k == 1536 || k == 2048 || k == 6144)) {
+-                key.wg_size = 32;
++                key.apple_serial_groups = true;
+                 key.apple_vec4 = src1_aligned && key.num_cols >= 2;
+             }
+         }
+@@ -2202,6 +2205,11 @@
+             defines.push_back("MMVQ");
+             defines.push_back("Q8_1_T");
+         }
++        // Each virtual subgroup traverses the same K values as in the original kernel.
++        if (key.apple_serial_groups) {
++            defines.push_back("APPLE_SERIAL_GROUPS=" + std::to_string(wg_size / 32) + "u");
++            variant += "_serial32";
++        }
+         if (key.apple_vec4) {
+             defines.push_back("APPLE_K_VEC4");
+             variant += "_av4";
+@@ -2226,7 +2234,7 @@
+ 
+         auto processed            = preprocessor.preprocess(shader_src, defines);
+         auto decisions            = std::make_shared<ggml_webgpu_mul_mat_vec_shader_decisions>();
+-        decisions->wg_size        = wg_size;
++        decisions->wg_size        = key.apple_serial_groups ? 32 : wg_size;
+         decisions->outputs_per_wg = outputs_per_wg;
+         decisions->vec_size       = key.vectorized ? 4 : 1;
+ 
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -75,7 +75,11 @@
+ }
+ #endif
+ 
++#ifdef APPLE_SERIAL_GROUPS
++@compute @workgroup_size(32)
++#else
+ @compute @workgroup_size(WG_SIZE)
++#endif
+ fn main(
+     @builtin(local_invocation_id) local_id: vec3<u32>,
+     @builtin(workgroup_id) wg_id: vec3<u32>,
+@@ -125,10 +129,36 @@
+     let acc = accumulate_vec_q_dot(thread_id, row_base, src0_batch_offset, src1q_idx_base);
+ #else
+     let src1_idx_base = params.offset_src1 + src13_idx * params.stride_13 + src12_idx * params.stride_12;
++#ifndef APPLE_SERIAL_GROUPS
+     let acc = accumulate_vec_dot(thread_id, row_base, src0_batch_offset, src1_idx_base);
+ #endif
+-
+-#ifdef USE_SUBGROUP_REDUCTION
++#endif
++
++#ifdef USE_SUBGROUP_REDUCTION
++#ifdef APPLE_SERIAL_GROUPS
++    // Replay each original subgroup in the same 32 lanes. Keep subgroup g's sum in
++    // lane g for the final reduction, preserving the original order without a barrier.
++    var partial: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
++    for (var g = 0u; g < APPLE_SERIAL_GROUPS; g++) {
++        let acc = accumulate_vec_dot(thread_id + 32u * g, row_base, src0_batch_offset, src1_idx_base);
++        for (var col = 0u; col < NUM_COLS; col++) {
++            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++                let v = subgroupAdd(acc[col][row]);
++                if (subgroup_invocation_id == g) {
++                    partial[col][row] = v;
++                }
++            }
++        }
++    }
++    for (var col = 0u; col < NUM_COLS; col++) {
++        for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++            let final_value = subgroupAdd(partial[col][row]);
++            if (subgroup_invocation_id == 0u && row_base + row < params.m) {
++                dst[dst_idx_base + col * params.m + row] = final_value;
++            }
++        }
++    }
++#else
+     if (num_subgroups == 1u) {
+         for (var col = 0u; col < NUM_COLS; col += 1u) {
+             for (var row = 0u; row < OUTPUTS_PER_WG; row += 1u) {
+@@ -165,6 +195,7 @@
+         }
+     }
+ #endif
++#endif
+ 
+ #ifdef USE_WORKGROUP_REDUCTION
+     for (var col = 0u; col < NUM_COLS; col += 1u) {

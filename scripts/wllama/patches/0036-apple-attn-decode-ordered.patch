@@ -1,0 +1,247 @@
+Keep the reference P times V reduction on 128-wide Apple decode heads.
+
+Avoid the block-classifier dispatch and score scratch. Match the existing
+split count, carry, FP32 score scaling and summation tree. Use only the
+measured F16 K/V layout and 32-lane subgroups. Other adapters, shapes
+and reductions retain their original code path.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -2252,6 +2252,9 @@
+     webgpu_pipeline pipeline  = ctx->shader_lib->get_flash_attn_vec_pipeline(op.shader_lib_ctx, op.kv_overlap);
+     auto *          decisions = static_cast<ggml_webgpu_flash_attn_vec_decisions *>(pipeline.context.get());
+ 
++    // The Apple split shader consumes mask values directly, with no block table.
++    const bool use_blk = op.has_mask && !decisions->apple_decode;
++
+     wgpu::Buffer blk_buf         = {};
+     uint64_t     blk_size_bytes  = 0;
+     uint32_t     blk_nblk0       = 0;
+@@ -2296,7 +2299,7 @@
+     webgpu_pipeline                   blk_pipeline;
+     std::vector<uint32_t>             blk_params;
+     std::vector<wgpu::BindGroupEntry> blk_entries;
+-    if (op.has_mask) {
++    if (use_blk) {
+         blk_nblk0                   = CEIL_DIV((uint32_t) K->ne[1], decisions->kv_tile);
+         blk_nblk1                   = (uint32_t) Q->ne[1];
+         blk_buf                     = ggml_webgpu_tensor_buf(dst);
+@@ -2325,7 +2328,7 @@
+     }
+ 
+     std::vector<uint32_t> split_params = op.params;
+-    if (op.has_mask) {
++    if (use_blk) {
+         split_params.push_back(0u);                     // blk_base
+         split_params.push_back(blk_nblk0);              // blk_nblk0
+         split_params.push_back(blk_nblk1);              // blk_nblk1
+@@ -2360,7 +2363,7 @@
+                                                                   ggml_webgpu_tensor_align_offset(ctx, sinks),
+                                                                   ggml_webgpu_tensor_binding_size(ctx, sinks)));
+     }
+-    if (op.has_mask) {
++    if (use_blk) {
+         split_entries.push_back(
+             ggml_webgpu_make_bind_group_entry(split_binding_index++, blk_buf, blk_entries[1].offset, blk_size_bytes));
+     }
+@@ -2406,7 +2409,7 @@
+ 
+     std::vector<webgpu_dispatch_desc> dispatches;
+ 
+-    if (op.has_mask) {
++    if (use_blk) {
+         dispatches.push_back({
+             blk_pipeline, std::move(blk_params), std::move(blk_entries), { blk_nblk0, blk_nblk1 * blk_batch_count }
+         });
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -656,14 +656,18 @@
+ 
+ struct ggml_webgpu_flash_attn_vec_pipeline_key {
+     ggml_webgpu_flash_attn_common_pipeline_key common;
+-
+-    bool operator==(const ggml_webgpu_flash_attn_vec_pipeline_key & other) const { return common == other.common; }
++    bool apple_decode;
++
++    bool operator==(const ggml_webgpu_flash_attn_vec_pipeline_key & other) const {
++        return common == other.common && apple_decode == other.apple_decode;
++    }
+ };
+ 
+ struct ggml_webgpu_flash_attn_vec_pipeline_key_hash {
+     size_t operator()(const ggml_webgpu_flash_attn_vec_pipeline_key & key) const {
+         size_t seed = 0;
+         ggml_webgpu_flash_attn_hash_common_pipeline_key(seed, key.common);
++        ggml_webgpu_hash_combine(seed, key.apple_decode);
+         return seed;
+     }
+ };
+@@ -687,6 +691,7 @@
+ };
+ 
+ struct ggml_webgpu_flash_attn_vec_decisions {
++    bool     apple_decode = false;
+     uint32_t kv_tile = 0;
+     uint32_t wg_size = 0;
+ };
+@@ -3101,6 +3106,29 @@
+         key.common = ggml_webgpu_flash_attn_make_common_pipeline_key(context, GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH,
+                                                                      kv_overlap);
+ 
++        // The vector path has already checked the K/V base alignment. Specialize
++        // only the single-batch 128-wide MQA layout on a fixed 32-lane subgroup.
++        const auto & a = key.common;
++        const auto * q = context.src0;
++        const auto * k = context.src1;
++        const auto * v = context.src2;
++        const auto * m = context.src3;
++        key.apple_decode =
++            context.vendor == "apple" && context.supports_subgroups &&
++            context.min_subgroup_size == 32 && context.max_subgroup_size == 32 &&
++            a.q_type == GGML_TYPE_F32 && a.dst_type == GGML_TYPE_F32 &&
++            a.k_type == GGML_TYPE_F16 && a.v_type == GGML_TYPE_F16 && a.k_direct && a.v_direct &&
++            a.head_dim_qk == 128 && a.head_dim_v == 128 && k->ne[0] == 128 &&
++            !a.kv_overlap && a.has_mask && !a.has_sinks && !a.uses_logit_softcap &&
++            ggml_get_op_params_f32(context.dst, 1) == 0.0f &&
++            q->ne[1] >= 1 && q->ne[1] <= 4 && q->ne[2] == 16 && q->ne[3] == 1 &&
++            (k->ne[1] == 256 || k->ne[1] == 512) && v->ne[1] == k->ne[1] &&
++            k->ne[2] == 1 && v->ne[2] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
++            q->nb[0] == 4 && q->nb[1] == 2048 * 4 && q->nb[2] == 128 * 4 &&
++            k->nb[0] == 2 && v->nb[0] == 2 && k->nb[1] == 128 * 2 && v->nb[1] == 128 * 2 &&
++            m->type == GGML_TYPE_F16 && m->ne[0] == k->ne[1] && m->ne[1] >= q->ne[1] &&
++            m->nb[0] == 2 && m->nb[1] == (size_t) k->ne[1] * 2;
++
+         auto it = flash_attn_vec_pipelines.find(key);
+         if (it != flash_attn_vec_pipelines.end()) {
+             return it->second;
+@@ -3110,12 +3138,16 @@
+         decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(context.wg_mem_limit_bytes, key.common.head_dim_qk,
+                                                                    key.common.head_dim_v, key.common.has_mask,
+                                                                    key.common.k_direct || key.common.v_direct);
+-        decisions.wg_size = context.max_subgroup_size;
++        decisions.wg_size      = context.max_subgroup_size;
++        decisions.apple_decode = key.apple_decode && decisions.kv_tile == 32;
+ 
+         std::string              variant = "flash_attn_vec";
+         std::vector<std::string> defines =
+             ggml_webgpu_flash_attn_common_defines(key.common, variant, 1u, decisions.kv_tile, decisions.wg_size);
+-        if (key.common.has_mask) {
++        if (decisions.apple_decode) {
++            defines.push_back("APPLE_ATTN_DECODE");
++            variant += "_apple_decode";
++        } else if (key.common.has_mask) {
+             defines.push_back("BLK");
+             variant.resize(variant.size() - (sizeof("_mask") - 1));
+             variant += "_mask_blk";
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_vec_split.wgsl
+@@ -18,6 +18,101 @@
+ const V_CHUNKS: u32 = HEAD_DIM_V / 4u;
+ const kv_shmem_size = KV_TILE * max(HEAD_DIM_QK, HEAD_DIM_V);
+ 
++#ifdef APPLE_ATTN_DECODE
++// One 32-lane subgroup handles a 128-element head. Each lane owns four output
++// channels and one mask/score per 32-key tile. KV lengths are multiples of 32.
++@compute @workgroup_size(32)
++fn main(@builtin(workgroup_id) group: vec3<u32>,
++        @builtin(subgroup_invocation_id) lane: u32) {
++    let split = group.x % params.nwg;
++    let row   = group.x / params.nwg;
++    let qi    = row % params.seq_len_q;
++    let head  = (row / params.seq_len_q) % params.n_heads;
++    let batch = row / (params.seq_len_q * params.n_heads);
++    let kv_head = head / params.q_per_kv;
++
++    let qo = params.offset_q + batch * params.stride_q3 + head * params.stride_q2 + qi * params.stride_q1;
++    let ko = params.offset_k + batch * params.stride_k3 + kv_head * params.stride_k2;
++    let vo = params.offset_v + batch * params.stride_v3 + kv_head * params.stride_v2;
++    let mo = params.offset_mask + batch * params.stride_mask3 + qi * params.seq_len_kv;
++
++    let tx = lane % 4u;
++    let ty = lane / 4u;
++    var query: array<vec4<f32>, 8>;
++    for (var i = 0u; i < 8u; i++) {
++        let off = qo + (tx + i * 4u) * 4u;
++        query[i] = vec4<f32>(Q[off], Q[off + 1u], Q[off + 2u], Q[off + 3u]);
++    }
++    var hi = FLOAT_MIN;
++    var den = 0.0f;
++    var acc = vec4<f32>(0.0);
++    for (var tile = split * 32u; tile < params.seq_len_kv; tile += params.nwg * 32u) {
++        let bias = f32(mask[mo + tile + lane]);
++        if (subgroupAll(bias <= -65504.0)) {
++            continue;
++        }
++
++        // Four lanes form one dot product. Exchange the eight resulting scores
++        // per iteration so each lane keeps one key position for online softmax.
++        var score = 0.0f;
++        for (var j = 0u; j < 4u; j++) {
++            let base = (ko + (tile + 8u * j + ty) * params.stride_k1) / 4u + tx;
++            var partial = 0.0f;
++            for (var i = 0u; i < 8u; i++) {
++                partial += dot(query[i], vec4<f32>(K[base + i * 4u]));
++            }
++            partial += subgroupShuffleXor(partial, 2u);
++            partial += subgroupShuffleXor(partial, 1u);
++            // Distribute scaled scores before applying the mask, so the product rounds separately.
++            let value = subgroupShuffle(partial * params.scale, (lane % 8u) * 4u);
++            score = select(score, value, lane / 8u == j);
++        }
++        let term = score + bias;
++        let next_hi = subgroupMax(max(hi, term));
++        let carry = exp(hi - next_hi);
++        let prob = exp(term - next_hi);
++        den = den * carry + subgroupAdd(prob);
++        hi = next_hi;
++        // Preserve the rounded carry of the previous tile before adding this one.
++        acc = select(vec4<f32>(0.0), acc * carry, carry != 0.0);
++        var sum = vec4<f32>(0.0);
++        // Eight lanes per channel sum the original four values each, then
++        // reduce at the three original distances. Each stripe updates four lanes.
++        for (var stripe = 0u; stripe < 8u; stripe++) {
++            let channel = stripe * 4u + tx;
++            var subtotal = vec4<f32>(0.0);
++            for (var i = 0u; i < 32u; i += 8u) {
++                let idx = i + ty;
++                let w = subgroupShuffle(prob, idx);
++                subtotal += w * vec4<f32>(V[(vo + (tile + idx) * params.stride_v1) / 4u + channel]);
++            }
++            subtotal += subgroupShuffleXor(subtotal, 16u);
++            subtotal += subgroupShuffleXor(subtotal, 8u);
++            subtotal += subgroupShuffleXor(subtotal, 4u);
++            sum = select(sum, subtotal, ty == stripe);
++        }
++        acc += sum;
++    }
++
++    if (params.nwg == 1u) {
++        let out_row = (batch * params.seq_len_q + qi) * params.n_heads + head;
++        let scale = select(0.0, 1.0 / den, den != 0.0);
++        dst[params.offset_dst / 4u + out_row * 32u + lane] = acc * scale;
++    } else {
++        let part = row * params.nwg + split;
++        let off = params.tmp_data_base + part * 128u + lane * 4u;
++        tmp[off] = acc.x;
++        tmp[off + 1u] = acc.y;
++        tmp[off + 2u] = acc.z;
++        tmp[off + 3u] = acc.w;
++        if (lane == 0u) {
++            let stat = params.tmp_stats_base + part * 2u;
++            tmp[stat] = den;
++            tmp[stat + 1u] = hi;
++        }
++    }
++}
++#else
+ #if defined(K_DIRECT) || defined(V_DIRECT)
+ // Shared memory for scale factor (d) in quantized K/V. Multiple threads use the same value,
+ // so caching it is more efficient, even on the direct path.
+@@ -512,3 +607,4 @@
+         }
+     }
+ }
++#endif

@@ -22,7 +22,7 @@ export interface LoadedModel {
 }
 
 interface RuntimeModelManagerOptions extends ModelManagerOptions {
-  createRuntime: (blob: Blob, selection: BackendSelection) => Promise<LlamaRuntime>;
+  createRuntime: (blob: Blob, selection: BackendSelection, id: ModelId) => Promise<LlamaRuntime>;
 }
 
 interface ModelDeletion {
@@ -186,7 +186,7 @@ export class ModelManager extends ModelStoreManager {
           },
         });
         if (cancelled()) throw abortError();
-        runtime = await this.createRuntime(blob, selection);
+        runtime = await this.createRuntime(blob, selection, modelId);
       } catch (error) {
         // A late GPU failure on a released model must not start another fallback load.
         if (cancelled()) {

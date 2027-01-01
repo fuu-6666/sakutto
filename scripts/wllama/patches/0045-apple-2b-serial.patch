@@ -1,0 +1,20 @@
+Extend the Apple serial specialization to the three measured PLaMo 2B widths.
+
+Keep the 0.8B path unchanged. Restrict the added dimensions to the
+same tested quant formats and Apple devices with 32-lane subgroups.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2097,9 +2097,9 @@
+             }
+             // Reproduce the original 32-lane partial sums without a workgroup barrier.
+             if (!key.src_overlap && key.src1_type == GGML_TYPE_F32 && key.num_cols >= 1 && key.num_cols <= 4 &&
+-                (k == 1536 || k == 2048 || k == 6144)) {
++                (k == 1536 || k == 2048 || k == 6144 || k == 2560 || k == 3072 || k == 10240)) {
+                 key.apple_serial_groups = true;
+-                key.apple_vec4 = src1_aligned && key.num_cols >= 2;
++                key.apple_vec4 = (k == 1536 || k == 2048 || k == 6144) && src1_aligned && key.num_cols >= 2;
+             }
+         }
+ 

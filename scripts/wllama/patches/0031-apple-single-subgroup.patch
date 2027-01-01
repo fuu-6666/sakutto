@@ -1,0 +1,21 @@
+Use one subgroup for floating-input k-quant mat-vec on Apple.
+
+Only width-32 subgroup devices and the tested Q4_K and Q6_K dimensions
+are eligible. Each lane visits more blocks. This changes the addition
+order and may change rounding. Other shapes keep their old workgroup.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2063,6 +2063,11 @@
+             if (k == 1536 || k == 2048) {
+                 key.wg_size = static_cast<uint32_t>(k / 16);
+             }
++            // One subgroup handles all blocks, with no cross-subgroup barrier.
++            if (!key.src_overlap && key.src1_type == GGML_TYPE_F32 && key.num_cols >= 1 && key.num_cols <= 4 &&
++                (k == 1536 || k == 2048 || k == 6144)) {
++                key.wg_size = 32;
++            }
+         }
+ 
+         auto it = mul_mat_vec_pipelines.find(key);

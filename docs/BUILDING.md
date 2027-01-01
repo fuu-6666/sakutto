@@ -921,9 +921,27 @@ output text.
 - Firefox, the CPU tier, non-NVIDIA GPUs, and the compat build. The order depends on GPU cache
   behavior, so the size of the effect can differ by adapter.
 
+## Apple and Turing WebGPU patch order
+
+Apply the 26 default patches through 0027, then 0028 (Apple), 0031–0048 (Apple),
+0051 (startup history) and 0052 (Turing). The last patch is relative to the Apple
+sources. Do not also apply the standalone Turing patch numbered 0028.
+
+The Apple path requires Apple subgroups with both reported widths equal to 32.
+It uses floating-point input for Q4_K and Q6_K mat-vec, with additional shape,
+alignment and binding checks for paired rows and vector loads. The Turing path
+uses Q8_1 input for MMVQ. The two paths share the host dispatch code. The cache
+key includes the row layout and reduction mode, and the dispatch size can differ
+from the logical stride used to reproduce the original partial sums.
+
+Only the default 0.8B model on Apple WebGPU with these subgroup widths, GPU layers,
+one CPU thread and four slots uses the startup history adjustment. Preparation
+requests release their slots without updating the LRU clock until the first
+ordinary job starts. The 2B model and other adapters keep their usual scheduling.
+
 ## Turing WebGPU reductions and attention
 
-`0028-webgpu-turing.patch` specializes the NVIDIA Turing path when subgroups are enabled
+`0052-webgpu-turing.patch` specializes the NVIDIA Turing path when subgroups are enabled
 and both reported subgroup size limits are 32. The original WebGPU capability checks and
 correctness probes still run. Other adapters and the CPU path keep their existing kernels.
 

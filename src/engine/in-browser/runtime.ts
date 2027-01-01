@@ -1,5 +1,6 @@
 import { loadWllamaRuntime } from '@sakutto/runtime-wllama/runtime';
-import type { RuntimeFactory } from '@sakutto/core/runtime';
+import type { BackendSelection } from '@sakutto/core/engine/in-browser/backend';
+import { StartupHistory } from './startup-history';
 import { lastWebGpuAdapterInfo } from '@/shared/capabilities';
 import { createWllama } from '../wllama';
 
@@ -25,7 +26,18 @@ export function webGpuAdapterFingerprint(): string {
     .join('|');
 }
 
-export const createWllamaRuntime: RuntimeFactory = (file, selection) =>
-  loadWllamaRuntime(file, selection, createWllama, {
-    adapterKey: selection.backend === 'webgpu' ? webGpuAdapterFingerprint() : '',
-  });
+export async function createWllamaRuntime(
+  file: Blob,
+  selection: BackendSelection,
+  separateStartup = false,
+) {
+  const history = separateStartup ? new StartupHistory() : undefined;
+  const runtime = await loadWllamaRuntime(
+    file,
+    selection,
+    history ? async (config) => history.wrap(await createWllama(config)) : createWllama,
+    { adapterKey: selection.backend === 'webgpu' ? webGpuAdapterFingerprint() : '' },
+  );
+  history?.attach(runtime);
+  return runtime;
+}

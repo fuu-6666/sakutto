@@ -155,7 +155,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(() => assertWave64ProbePlacement(extraCloser)).toThrow(/extra closing brace/);
   });
 
-  it('shrinks the mat-vec workgroup only for NVIDIA Q4_K and Q6_K with subgroups', () => {
+  it('limits the integer mat-vec workgroup change to NVIDIA Q4_K and Q6_K with subgroups', () => {
     const patch = readFileSync(
       new URL('../scripts/wllama/patches/0010-webgpu-mat-vec-workgroup.patch', import.meta.url),
       'utf8',
@@ -169,6 +169,24 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.wg_size);');
     expect(patch).toContain('variant += "_wg" + std::to_string(wg_size);');
     expect(patch).not.toContain('mul_mat_vec.wgsl');
+  });
+
+  it('keeps the Apple short-row workgroup on the 32-wide floating-input k-quant path', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0028-apple-mat-vec-workgroup.patch', import.meta.url),
+      'utf8',
+    );
+    expect(patch).toContain(
+      '!key.use_mmvq && context.vendor == "apple" && context.supports_subgroups',
+    );
+    expect(patch).toContain('context.min_subgroup_size == 32 && context.max_subgroup_size == 32');
+    expect(patch).toContain('key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K');
+    expect(patch).toContain('if (k == 1536 || k == 2048)');
+    expect(patch).toContain('key.wg_size = static_cast<uint32_t>(k / 16);');
+    expect(patch.indexOf('key.wg_size = static_cast')).toBeLessThan(
+      patch.indexOf('mul_mat_vec_pipelines.find(key)'),
+    );
+    expect(patch).not.toContain('wgsl-shaders/');
   });
 
   it('scans for the largest logit only when the sampler chain can return nothing else', () => {
@@ -448,11 +466,29 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(() => check('#if A\n#else\n#elif B\n#endif')).toThrow('unexpected #elif');
   });
 
-  describe('NVIDIA Turing wave32', () => {
+  it('excludes only opted-in four-slot GPU startup requests from native slot recency', () => {
     const patch = readFileSync(
-      new URL('../scripts/wllama/patches/0028-webgpu-turing.patch', import.meta.url),
+      new URL('../scripts/wllama/patches/0051-ignore-startup-recency.patch', import.meta.url),
       'utf8',
     );
+    expect(patch).toContain('bool sakutto_startup = false;');
+    expect(patch).toContain(
+      'task.sakutto_startup = !is_chat && params.n_parallel == 4 && params.n_gpu_layers > 0 &&\n+          !task.params.cache_prompt && body.value("sakutto_startup", false);',
+    );
+    // Even a startup request must release its slot.
+    expect(patch).toMatch(
+      /\+ +if \(!task->sakutto_startup\) \{\n\+ +t_last_used = ggml_time_us\(\);\n\+ +\}\s+state = SLOT_STATE_IDLE;/,
+    );
+  });
+
+  describe('NVIDIA Turing wave32', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0052-webgpu-turing.patch', import.meta.url),
+      'utf8',
+    )
+      .split('\n')
+      .filter((line) => !line.startsWith('-'))
+      .join('\n');
 
     it('keeps the direct V reduction on masked f16 Turing wave32 heads', () => {
       expect(patch).toContain(
@@ -487,7 +523,12 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       expect(patch).toContain('key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K');
       expect(patch).toContain('key.wg_size > 32 && key.wg_size <= 256 && key.wg_size % 32 == 0');
       expect(patch).toContain('key.num_cols >= 1 && key.num_cols <= 16');
-      expect(patch).toContain('decisions->wg_size        = key.turing_mmvq ? 32u : wg_size');
+      expect(patch).toContain(
+        'decisions->wg_size        = (key.apple_serial_groups || key.turing_mmvq) ? 32u : wg_size',
+      );
+      expect(patch).toContain(
+        '#if defined(APPLE_SERIAL_GROUPS) || defined(TURING_REDUCE_SCATTER)\n @compute @workgroup_size(32)\n #else\n @compute @workgroup_size(WG_SIZE)',
+      );
       expect(patch).toContain('wave < WG_SIZE / 32u');
       expect(patch).toContain('accumulate_vec_q_dot(lane + wave * 32u, row_base');
       expect(patch).toContain('subgroupShuffleXor(select(b, a, high), bit)');
@@ -532,9 +573,34 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       expect(patch).toContain('columns, batches, 0, dispatches');
       expect(patch).toContain('rest, 1, batches * columns, dispatches');
       expect(patch).toContain('get_mul_mat_vec_pipeline(shader_lib_ctx, false, true)');
-      expect(patch).toContain('get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap, use_mmvq)');
+      expect(patch).toContain(
+        'get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap, use_mmvq, src1_aligned)',
+      );
       expect(patch).toContain('defined(TURING_REDUCE_SCATTER) && defined(MUL_ACC_Q6_K)');
       expect(patch).toContain('(byte_offset & 2u) != 0u');
+    });
+
+    it('keeps Apple vector alignment independent of MMVQ eligibility on the original tensors', () => {
+      expect(patch).toContain('bool src_overlap, bool use_mmvq, bool src1_aligned = false');
+      expect(patch).toContain('key.use_mmvq    = use_mmvq;');
+      expect(patch).toContain(
+        'src1_aligned = !use_mmvq && !src_overlap && ggml_webgpu_tensor_misalignment(ctx, src1) % 16 == 0',
+      );
+      for (const field of ['apple_serial_groups', 'apple_vec4']) {
+        expect(patch).toContain(field + ' == other.' + field);
+        expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.' + field + ')');
+      }
+    });
+
+    it('keeps the Apple and Turing RMS variants separate in the same pipeline cache', () => {
+      expect(patch).toContain(
+        'get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap, turing_wave32, apple_wg_size)',
+      );
+      expect(patch).toContain('bool src_overlap, bool turing_wave32, uint32_t apple_wg_size');
+      expect(patch).toContain('apple_wg_size == other.apple_wg_size &&');
+      expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.apple_wg_size)');
+      expect(patch).toContain('key.apple_wg_size != 0 ? key.apple_wg_size :');
+      expect(patch).toContain('} else if (key.turing_head) {');
     });
 
     it('reduces a disjoint four-way RMS head with the same half-stride tree', () => {
@@ -566,6 +632,29 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
         'dst[dst_idx_base + (col + 8u) * params.m + row] = hi_even + hi_odd;',
       );
       expect(patch).toContain('dst[dst_idx_base + col * params.m + row] = even + odd;');
+    });
+
+    it('writes each output exactly once for all sixteen MMVQ batch widths', () => {
+      const lanes = [...patch.matchAll(/const LANES_PER_OUTPUT: u32 = (\d+)u;/g)].map((m) =>
+        Number(m[1]),
+      );
+      expect(lanes).toEqual([1, 2, 4, 8]);
+      expect(patch).toContain('let output_idx = lane / LANES_PER_OUTPUT;');
+      expect(patch).toContain('lane % LANES_PER_OUTPUT == 0u && output_idx < params.n * 4u');
+      expect(patch).toContain('let col = output_idx / 4u;');
+      expect(patch).toContain('let row = output_idx % 4u;');
+      for (let n = 1; n <= 16; n++) {
+        const cols = n <= 2 ? n : n <= 8 ? 8 : 16;
+        const stride = lanes[cols >= 8 ? 0 : cols === 2 ? 2 : 3]!;
+        const writes: number[] = [];
+        for (let lane = 0; lane < 32; lane += stride) {
+          const index = lane / stride;
+          if (index >= n * 4) continue;
+          writes.push(index);
+          if (cols === 16 && index + 8 * 4 < n * 4) writes.push(index + 8 * 4);
+        }
+        expect(writes.sort((a, b) => a - b)).toEqual(Array.from({ length: 4 * n }, (_, i) => i));
+      }
     });
 
     it('loads four rows before the input columns and leaves the Q8_1 layout intact', () => {

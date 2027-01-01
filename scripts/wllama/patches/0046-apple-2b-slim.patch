@@ -1,0 +1,20 @@
+Extend the Apple slim specialization to the three measured PLaMo 2B widths.
+
+Keep the 0.8B path unchanged. Restrict the added dimensions to the
+same tested quant formats and Apple devices with 32-lane subgroups.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2099,6 +2099,11 @@
+             if (!key.src_overlap && key.src1_type == GGML_TYPE_F32 && key.num_cols >= 1 && key.num_cols <= 4 &&
+                 (k == 1536 || k == 2048 || k == 6144 || k == 2560 || k == 3072 || k == 10240)) {
+                 key.apple_serial_groups = true;
++                // The 2560/3072 rows need only five/six groups. The remaining
++                // groups would contribute zero. Keep 256 lanes for 10240.
++                if (k == 2560 || k == 3072) {
++                    key.wg_size = static_cast<uint32_t>(k / 16);
++                }
+                 key.apple_vec4 = (k == 1536 || k == 2048 || k == 6144) && src1_aligned && key.num_cols >= 2;
+             }
+         }
