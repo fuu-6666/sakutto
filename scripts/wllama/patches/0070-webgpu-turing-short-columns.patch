@@ -1,0 +1,117 @@
+WebGPU: specialize three and four MMVQ columns on NVIDIA Turing wave32
+
+Keep exact widths as distinct cache keys for the two scalar reductions.
+Use two lanes per output and exchange in the original 16, 8, 4, 2, 1 order.
+For three columns the last four values are zero and never index acc[3].
+Retain the original block stride, packed Q6_K loads and input/output bounds.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+index 3bfebb9..ba1f5d5 100644
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2164,7 +2164,7 @@ class ggml_webgpu_shader_lib {
+ 
+         // Reuse the same pipeline for short final batches. The uniforms keep the
+         // true column count for addressing, including the output buffer stride.
+-        if (key.turing_mmvq && key.num_cols >= 3) {
++        if (key.turing_mmvq && key.num_cols >= 5) {
+             key.num_cols = key.num_cols > 8 ? 16 : 8;
+         }
+ 
+@@ -2355,6 +2355,10 @@ class ggml_webgpu_shader_lib {
+         defines.push_back(std::string("NUM_COLS=") + std::to_string(key.num_cols));
+         if (key.turing_mmvq) {
+             defines.push_back("TURING_REDUCE_SCATTER");
++            // Three and four columns have distinct keys before the cache lookup.
++            if (key.num_cols == 3 || key.num_cols == 4) {
++                defines.push_back("TURING_SHORT_COLUMNS");
++            }
+             variant += "_rs32";
+         }
+ 
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+index c0456f1..a1df7f9 100644
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -70,6 +70,9 @@ struct MulMatParams {
+ #ifdef TURING_REDUCE_SCATTER
+ // One lane group owns an output scalar. Select which half of the columns
+ // to retain before each exchange, so the partner sends only the needed half.
++#ifdef TURING_SHORT_COLUMNS
++const LANES_PER_OUTPUT: u32 = 2u;
++#else
+ fn merge_cols(a: vec4<f32>, b: vec4<f32>, lane: u32, bit: u32) -> vec4<f32> {
+     let high = (lane & bit) != 0u;
+     return select(a, b, high) + subgroupShuffleXor(select(b, a, high), bit);
+@@ -127,6 +130,7 @@ fn reduce_columns(acc: array<array<f32, 4>, NUM_COLS>, lane: u32, first: u32) ->
+ #endif
+     return total;
+ }
++#endif
+ #elif defined(USE_SUBGROUP_REDUCTION)
+ // Flattened as [col][row][subgroup] so all columns share a single barrier when num_subgroups > 1.
+ const MAX_SG: u32 = (u32(WG_SIZE) + 3u) / 4u;
+@@ -268,13 +272,40 @@ fn main(
+ #endif
+     for (var wave = 0u; wave < WG_SIZE / 32u; wave++) {
+         let acc = accumulate_vec_q_dot(lane + wave * 32u, row_base, src0_batch_offset, src1q_idx_base);
++#ifdef TURING_SHORT_COLUMNS
++        let v0_16_0 = select(acc[0][0], acc[2][0], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[2][0], acc[0][0], (lane & 16u) != 0u), 16u);
++        let v0_16_1 = select(acc[0][1], acc[2][1], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[2][1], acc[0][1], (lane & 16u) != 0u), 16u);
++        let v0_16_2 = select(acc[0][2], acc[2][2], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[2][2], acc[0][2], (lane & 16u) != 0u), 16u);
++        let v0_16_3 = select(acc[0][3], acc[2][3], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[2][3], acc[0][3], (lane & 16u) != 0u), 16u);
++#if NUM_COLS == 3
++        let v0_16_4 = select(acc[1][0], 0.0f, (lane & 16u) != 0u) + subgroupShuffleXor(select(0.0f, acc[1][0], (lane & 16u) != 0u), 16u);
++        let v0_16_5 = select(acc[1][1], 0.0f, (lane & 16u) != 0u) + subgroupShuffleXor(select(0.0f, acc[1][1], (lane & 16u) != 0u), 16u);
++        let v0_16_6 = select(acc[1][2], 0.0f, (lane & 16u) != 0u) + subgroupShuffleXor(select(0.0f, acc[1][2], (lane & 16u) != 0u), 16u);
++        let v0_16_7 = select(acc[1][3], 0.0f, (lane & 16u) != 0u) + subgroupShuffleXor(select(0.0f, acc[1][3], (lane & 16u) != 0u), 16u);
++#else
++        let v0_16_4 = select(acc[1][0], acc[3][0], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[3][0], acc[1][0], (lane & 16u) != 0u), 16u);
++        let v0_16_5 = select(acc[1][1], acc[3][1], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[3][1], acc[1][1], (lane & 16u) != 0u), 16u);
++        let v0_16_6 = select(acc[1][2], acc[3][2], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[3][2], acc[1][2], (lane & 16u) != 0u), 16u);
++        let v0_16_7 = select(acc[1][3], acc[3][3], (lane & 16u) != 0u) + subgroupShuffleXor(select(acc[3][3], acc[1][3], (lane & 16u) != 0u), 16u);
++#endif
++        let v0_8_0 = select(v0_16_0, v0_16_4, (lane & 8u) != 0u) + subgroupShuffleXor(select(v0_16_4, v0_16_0, (lane & 8u) != 0u), 8u);
++        let v0_8_1 = select(v0_16_1, v0_16_5, (lane & 8u) != 0u) + subgroupShuffleXor(select(v0_16_5, v0_16_1, (lane & 8u) != 0u), 8u);
++        let v0_8_2 = select(v0_16_2, v0_16_6, (lane & 8u) != 0u) + subgroupShuffleXor(select(v0_16_6, v0_16_2, (lane & 8u) != 0u), 8u);
++        let v0_8_3 = select(v0_16_3, v0_16_7, (lane & 8u) != 0u) + subgroupShuffleXor(select(v0_16_7, v0_16_3, (lane & 8u) != 0u), 8u);
++        let v0_4_0 = select(v0_8_0, v0_8_2, (lane & 4u) != 0u) + subgroupShuffleXor(select(v0_8_2, v0_8_0, (lane & 4u) != 0u), 4u);
++        let v0_4_1 = select(v0_8_1, v0_8_3, (lane & 4u) != 0u) + subgroupShuffleXor(select(v0_8_3, v0_8_1, (lane & 4u) != 0u), 4u);
++        let v0_2_0 = select(v0_4_0, v0_4_1, (lane & 2u) != 0u) + subgroupShuffleXor(select(v0_4_1, v0_4_0, (lane & 2u) != 0u), 2u);
++        let v0_1_0 = v0_2_0 + subgroupShuffleXor(v0_2_0, 1u);
++        sums[wave] = v0_1_0;
++#else
+         sums[wave] = reduce_columns(acc, lane, 0u);
++#endif
+ #if NUM_COLS == 16
+         upper[wave] = reduce_columns(acc, lane, 8u);
+ #endif
+     }
+     let output_idx = lane / LANES_PER_OUTPUT;
+-#if NUM_COLS >= 8
++#if NUM_COLS >= 3
+     if (lane % LANES_PER_OUTPUT == 0u && output_idx < params.n * 4u) {
+ #else
+     if (lane % LANES_PER_OUTPUT == 0u && output_idx < NUM_COLS * 4u) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+index 5dda2b0..0567ac7 100644
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+@@ -493,7 +493,7 @@ fn accumulate_vec_q_dot(thread_id: u32, row_base: u32, src0_batch_offset: u32, s
+     let tid = thread_id % THREADS_PER_BLOCK;
+ 
+     for (var block = thread_id / THREADS_PER_BLOCK; block < params.k / BLOCK_SIZE; block += WG_SIZE / THREADS_PER_BLOCK) {
+-#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 8
++#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 3
+         // Four weights fit in fewer temporaries than eight or sixteen inputs.
+         // Keep the order of every dot product and its scaling operations.
+         var qa: array<vec4<u32>, OUTPUTS_PER_WG>;
+@@ -576,7 +576,7 @@ fn accumulate_vec_q_dot(thread_id: u32, row_base: u32, src0_batch_offset: u32, s
+                     acc[col][row] += b_ds * dm * f32(row_sum);
+ #endif // MUL_ACC_Q1_0
+ 
+-#if !defined(TURING_REDUCE_SCATTER) || NUM_COLS < 8
++#if !defined(TURING_REDUCE_SCATTER) || NUM_COLS < 3
+                 }
+ #endif
+             }

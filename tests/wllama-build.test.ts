@@ -669,6 +669,64 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       expect(patch).toContain('qs: array<u32, 8>');
     });
 
+    describe('three and four MMVQ columns', () => {
+      const short = readFileSync(
+        new URL(
+          '../scripts/wllama/patches/0070-webgpu-turing-short-columns.patch',
+          import.meta.url,
+        ),
+        'utf8',
+      )
+        .split('\n')
+        .filter((line) => line.startsWith('+') || line.startsWith(' '))
+        .map((line) => line.slice(1))
+        .join('\n');
+
+      it('keeps exact Turing widths before lookup and guards the input and output', () => {
+        expect(short).toContain('if (key.turing_mmvq && key.num_cols >= 5) {');
+        expect(short).toContain('key.num_cols = key.num_cols > 8 ? 16 : 8;');
+        expect(short).toMatch(
+          /if \(key\.turing_mmvq\) \{\s*defines\.push_back\("TURING_REDUCE_SCATTER"\);[\s\S]*?if \(key\.num_cols == 3 \|\| key\.num_cols == 4\) \{\s*defines\.push_back\("TURING_SHORT_COLUMNS"\);/,
+        );
+        expect(short).toContain('#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 3');
+        expect(short).toContain('#if !defined(TURING_REDUCE_SCATTER) || NUM_COLS < 3');
+        expect(short).toContain(
+          '#if NUM_COLS >= 3\n    if (lane % LANES_PER_OUTPUT == 0u && output_idx < params.n * 4u)',
+        );
+        const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
+        expect(build).toContain('defines.push_back("TURING_SHORT_COLUMNS");');
+        expect(build).toContain('#ifdef TURING_SHORT_COLUMNS');
+      });
+
+      it.each([3, 4])('preserves each exchange and pads column four for width %i', (width) => {
+        const body = short.replace(
+          /#if NUM_COLS == 3\n([\s\S]*?)#else\n([\s\S]*?)#endif/,
+          width === 3 ? '$1' : '$2',
+        );
+        expect(body).toContain('const LANES_PER_OUTPUT: u32 = 2u;');
+        if (width === 3) expect(body).not.toContain('acc[3]');
+        // An exchange halves the set of possible outputs. The remaining two
+        // lanes hold the same output and only the even lane writes it.
+        let values = Array.from({ length: 16 }, (_, i) =>
+          i < 4 * width ? `acc[${Math.floor(i / 4)}][${i % 4}]` : '0.0f',
+        );
+        for (const bit of [16, 8, 4, 2]) {
+          const high = `(lane & ${bit}u) != 0u`;
+          const half = values.length / 2;
+          values = values.slice(0, half).map((a, i) => {
+            const b = values[i + half];
+            const name = `v0_${bit}_${i}`;
+            expect(body).toContain(
+              `let ${name} = select(${a}, ${b}, ${high}) + subgroupShuffleXor(select(${b}, ${a}, ${high}), ${bit}u);`,
+            );
+            return name;
+          });
+        }
+        expect(body).toContain('let v0_1_0 = v0_2_0 + subgroupShuffleXor(v0_2_0, 1u);');
+        expect(body).toContain('sums[wave] = v0_1_0;');
+      });
+    });
+
     it('preserves score positions and probability order on masked F16 attention', () => {
       expect(patch).toContain('key.common.k_direct && key.common.k_type == GGML_TYPE_F16');
       expect(patch).toContain('key.common.v_direct && key.common.v_type == GGML_TYPE_F16');

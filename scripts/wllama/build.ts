@@ -65,6 +65,19 @@ const PATCH_MARKERS: ReadonlyArray<readonly [string, string]> = [
   ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl', '#ifdef APPLE_RMS'],
   ['cpp/wllama-context.h', 'task.sakutto_startup = !is_chat'],
   ['llama.cpp/tools/server/server-context.cpp', 'if (!task->sakutto_startup)'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp',
+    'if (key.turing_mmvq && key.num_cols >= 5) {',
+  ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp',
+    'defines.push_back("TURING_SHORT_COLUMNS");',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl', '#ifdef TURING_SHORT_COLUMNS'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl',
+    '#if defined(TURING_REDUCE_SCATTER) && NUM_COLS >= 3',
+  ],
   ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl', '#ifdef TURING_REDUCE_SCATTER'],
   [
     'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl',
