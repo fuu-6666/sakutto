@@ -1,0 +1,266 @@
+diff --git a/scripts/wllama/build.ts b/scripts/wllama/build.ts
+index 20ce678..0b09a22 100644
+--- a/scripts/wllama/build.ts
++++ b/scripts/wllama/build.ts
+@@ -64,6 +64,7 @@ const PATCH_MARKERS: ReadonlyArray<readonly [string, string]> = [
+   ],
+   ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl', '#ifdef APPLE_RMS'],
+   ['cpp/wllama-context.h', 'task.sakutto_startup = !is_chat'],
++  ['cpp/wllama-context.h', 'body.value("sakutto_turing_startup", false)'],
+   ['llama.cpp/tools/server/server-context.cpp', 'if (!task->sakutto_startup)'],
+   ['llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl', '#ifdef TURING_REDUCE_SCATTER'],
+   [
+diff --git a/src/engine/in-browser/runtime.ts b/src/engine/in-browser/runtime.ts
+index b68ca63..787d2f2 100644
+--- a/src/engine/in-browser/runtime.ts
++++ b/src/engine/in-browser/runtime.ts
+@@ -29,9 +29,9 @@ export function webGpuAdapterFingerprint(): string {
+ export async function createWllamaRuntime(
+   file: Blob,
+   selection: BackendSelection,
+-  separateStartup = false,
++  separateStartup: boolean | 'turing' = false,
+ ) {
+-  const history = separateStartup ? new StartupHistory() : undefined;
++  const history = separateStartup ? new StartupHistory(separateStartup === 'turing') : undefined;
+   const runtime = await loadWllamaRuntime(
+     file,
+     selection,
+diff --git a/src/engine/in-browser/startup-history.ts b/src/engine/in-browser/startup-history.ts
+index 7923841..3cb314d 100644
+--- a/src/engine/in-browser/startup-history.ts
++++ b/src/engine/in-browser/startup-history.ts
+@@ -16,11 +16,15 @@ const startup = new WeakMap<LlamaRuntime, StartupHistory>();
+ export class StartupHistory {
+   private preparing = true;
+ 
++  constructor(readonly turing = false) {}
++
+   wrap(client: Wllama): Wllama {
+     const complete = client.createCompletion.bind(client);
+     client.createCompletion = (params) => {
+       if (!this.preparing) return complete(params);
+-      const initial = { ...params, sakutto_startup: true };
++      const initial = this.turing
++        ? { ...params, sakutto_turing_startup: true }
++        : { ...params, sakutto_startup: true };
+       return complete(initial);
+     };
+     return client;
+@@ -39,7 +43,7 @@ class StartupScheduler extends JobScheduler {
+   private pending: StartupHistory | undefined;
+ 
+   constructor(history: StartupHistory) {
+-    super(4, 'wave');
++    super(history.turing ? 16 : 4, history.turing ? 'staged' : 'wave');
+     this.pending = history;
+   }
+ 
+diff --git a/src/engine/offscreen/host.ts b/src/engine/offscreen/host.ts
+index 90fae06..3146f35 100644
+--- a/src/engine/offscreen/host.ts
++++ b/src/engine/offscreen/host.ts
+@@ -56,6 +56,7 @@ import {
+ } from '@sakutto/core/engine/in-browser/backend';
+ import { SakuttoTranslationEngine } from '@sakutto/core/engine/in-browser/engine';
+ import { useApplePageOrder } from '../in-browser/apple-order';
++import { useTuringStartupHistory } from '../in-browser/turing-order';
+ import { LazyInBrowserEngine } from '../in-browser/lazy-engine';
+ import {
+   WEBGPU_LOAD_MAX_MS,
+@@ -723,7 +724,13 @@ export class EngineHost {
+     const manager = new ModelManager({
+       store,
+       createRuntime: (file, chosen, id) =>
+-        createWllamaRuntime(file, chosen, useApplePageOrder(id, chosen, orderGpu)),
++        createWllamaRuntime(
++          file,
++          chosen,
++          useTuringStartupHistory(id, chosen, orderGpu)
++            ? 'turing'
++            : useApplePageOrder(id, chosen, orderGpu),
++        ),
+       onStatus: (status) => this.publishModelStatus(status),
+     });
+     this.folderSession = new SharedFolderSession(store, manager);
+diff --git a/tests/startup-history.test.ts b/tests/startup-history.test.ts
+index f57b4b1..504848d 100644
+--- a/tests/startup-history.test.ts
++++ b/tests/startup-history.test.ts
+@@ -3,7 +3,7 @@ import type { LlamaRuntime } from '@sakutto/core';
+ import { StartupHistory, startupScheduler } from '@/engine/in-browser/startup-history';
+ import type { Wllama } from '@/engine/wllama';
+ 
+-function model() {
++function model(turing = false) {
+   const complete = vi.fn<Wllama['createCompletion']>().mockResolvedValue(undefined);
+   const original: Wllama = {
+     loadModel: () => Promise.resolve(),
+@@ -12,13 +12,13 @@ function model() {
+     exit: () => Promise.resolve(),
+   };
+   const runtime: LlamaRuntime = {
+-    parallel: 4,
++    parallel: turing ? 16 : 4,
+     threads: 1,
+     backend: 'webgpu',
+     complete: () => Promise.resolve(),
+     dispose: () => Promise.resolve(),
+   };
+-  const history = new StartupHistory();
++  const history = new StartupHistory(turing);
+   const client = history.wrap(original);
+   expect(startupScheduler(runtime)).toBeUndefined();
+   history.attach(runtime);
+@@ -45,6 +45,22 @@ describe('startup requests and native slot history', () => {
+   afterEach(() => {
+     vi.useRealTimers();
+   });
++  it('preserves the Turing pool and stops marking requests at first translation', async () => {
++    const m = model(true);
++    expect(m.scheduler.concurrency).toBe(16);
++    await m.submit();
++    m.enqueue(99);
++    await vi.runAllTimersAsync();
++    expect(m.complete.mock.calls).toHaveLength(2);
++    for (const [params] of m.complete.mock.calls) {
++      expect(params).toEqual({ ...m.request, sakutto_turing_startup: true });
++    }
++    m.enqueue(0);
++    await vi.runAllTimersAsync();
++    await m.submit();
++    expect(m.complete.mock.calls[2]?.[0]).toBe(m.request);
++    expect(m.complete.mock.calls[3]?.[0]).toBe(m.request);
++  });
+   it('marks model checks and early cache work only and preserves request parameters', async () => {
+     const m = model();
+     await m.submit();
+diff --git a/scripts/wllama/patches/0071-turing-startup-history.patch b/scripts/wllama/patches/0071-turing-startup-history.patch
+new file mode 100644
+index 0000000..2292aaa
+--- /dev/null
++++ b/scripts/wllama/patches/0071-turing-startup-history.patch
+@@ -0,0 +1,20 @@
++WebGPU: let opted-in 16-slot Turing startup tasks leave slot recency untouched
++
++The host selects the standard model on Turing wave32 only. Use a separate
++request flag, leaving the four-slot opt-in, KV policy, slot release and
++selection for subsequent jobs unchanged.
++
++diff --git a/cpp/wllama-context.h b/cpp/wllama-context.h
++--- a/cpp/wllama-context.h
+++++ b/cpp/wllama-context.h
++@@ -324,6 +324,10 @@
++       task.params.res_type = res_type;
++       task.sakutto_startup = !is_chat && params.n_parallel == 4 && params.n_gpu_layers > 0 &&
++           !task.params.cache_prompt && body.value("sakutto_startup", false);
+++      if (!is_chat && params.n_parallel == 16 && params.n_gpu_layers > 0 &&
+++          params.cpuparams.n_threads == 1 && !task.params.cache_prompt && body.value("sakutto_turing_startup", false)) {
+++          task.sakutto_startup = true;
+++      }
++       task.cli_prompt = prompt;
++       task.cli_files = files;
++       task.cli = true;
+diff --git a/src/engine/in-browser/turing-order.ts b/src/engine/in-browser/turing-order.ts
+new file mode 100644
+index 0000000..429a5c3
+--- /dev/null
++++ b/src/engine/in-browser/turing-order.ts
+@@ -0,0 +1,27 @@
++import type { BackendSelection } from '@sakutto/core/engine/in-browser/backend';
++import { DEFAULT_MODEL_ID, type ModelId } from '@sakutto/models/catalog';
++import type { GpuDiagnostic } from '@/shared/gpu-diagnostic';
++
++export function useTuringStartupHistory(
++  id: ModelId | undefined,
++  selection: BackendSelection,
++  gpu:
++    | Pick<
++        GpuDiagnostic,
++        'vendor' | 'architecture' | 'subgroups' | 'subgroupMinSize' | 'subgroupMaxSize'
++      >
++    | undefined,
++): boolean {
++  return (
++    id === DEFAULT_MODEL_ID &&
++    selection.backend === 'webgpu' &&
++    selection.nThreads === 1 &&
++    selection.nParallel === 16 &&
++    selection.nGpuLayers > 0 &&
++    gpu?.vendor === 'nvidia' &&
++    gpu.architecture === 'turing' &&
++    gpu.subgroups === true &&
++    gpu.subgroupMinSize === 32 &&
++    gpu.subgroupMaxSize === 32
++  );
++}
+diff --git a/tests/turing-order.test.ts b/tests/turing-order.test.ts
+new file mode 100644
+index 0000000..c86864f
+--- /dev/null
++++ b/tests/turing-order.test.ts
+@@ -0,0 +1,64 @@
++import { readFileSync } from 'node:fs';
++import { describe, expect, it } from 'vitest';
++import type { BackendSelection } from '@sakutto/core/engine/in-browser/backend';
++import { DEFAULT_MODEL_ID } from '@sakutto/models/catalog';
++import { useTuringStartupHistory } from '@/engine/in-browser/turing-order';
++
++const selection: BackendSelection = {
++  backend: 'webgpu',
++  tier: 'g',
++  nParallel: 16,
++  nThreads: 1,
++  nGpuLayers: 99999,
++  nCtx: 16384,
++};
++const gpu = {
++  vendor: 'nvidia',
++  architecture: 'turing',
++  subgroups: true,
++  subgroupMinSize: 32,
++  subgroupMaxSize: 32,
++};
++describe('Turing startup history', () => {
++  it('requires the default model on a verified Turing device', () => {
++    expect(useTuringStartupHistory(DEFAULT_MODEL_ID, selection, gpu)).toBe(true);
++    expect(useTuringStartupHistory(undefined, selection, gpu)).toBe(false);
++    expect(useTuringStartupHistory('plamo-3-translate-2b-q4_k_m', selection, gpu)).toBe(false);
++    expect(useTuringStartupHistory(DEFAULT_MODEL_ID, selection, undefined)).toBe(false);
++    for (const change of [
++      { vendor: 'apple' },
++      { architecture: 'ampere' },
++      { subgroups: false },
++      { subgroupMinSize: 16 },
++      { subgroupMaxSize: 64 },
++    ]) {
++      expect(useTuringStartupHistory(DEFAULT_MODEL_ID, selection, { ...gpu, ...change })).toBe(
++        false,
++      );
++    }
++    const invalid: Partial<BackendSelection>[] = [
++      { backend: 'cpu-wasm' },
++      { backend: 'local-server' },
++      { nParallel: 4 },
++      { nThreads: 2 },
++      { nGpuLayers: 0 },
++    ];
++    for (const change of invalid)
++      expect(useTuringStartupHistory(DEFAULT_MODEL_ID, { ...selection, ...change }, gpu)).toBe(
++        false,
++      );
++  });
++  it('opts in only for single-threaded, non-chat GPU completions without prompt caching', () => {
++    const patch = readFileSync(
++      new URL('../scripts/wllama/patches/0071-turing-startup-history.patch', import.meta.url),
++      'utf8',
++    );
++    expect(patch).toContain(
++      'if (!is_chat && params.n_parallel == 16 && params.n_gpu_layers > 0 &&',
++    );
++    expect(patch).toContain(
++      'params.cpuparams.n_threads == 1 && !task.params.cache_prompt && body.value("sakutto_turing_startup", false)',
++    );
++    expect(patch).toContain('task.sakutto_startup = true;');
++  });
++});
