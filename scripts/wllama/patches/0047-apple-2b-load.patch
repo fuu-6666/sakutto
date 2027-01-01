@@ -1,0 +1,17 @@
+Extend the Apple load specialization to the three measured PLaMo 2B widths.
+
+Keep the 0.8B path unchanged. Restrict the added dimensions to the
+same tested quant formats and Apple devices with 32-lane subgroups.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2104,7 +2104,7 @@
+                 if (k == 2560 || k == 3072) {
+                     key.wg_size = static_cast<uint32_t>(k / 16);
+                 }
+-                key.apple_vec4 = (k == 1536 || k == 2048 || k == 6144) && src1_aligned && key.num_cols >= 2;
++                key.apple_vec4 = src1_aligned && key.num_cols >= 2;
+             }
+         }
+ 

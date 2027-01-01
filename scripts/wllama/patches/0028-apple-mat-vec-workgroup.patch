@@ -1,0 +1,27 @@
+Size the floating-input k-quant workgroup for short rows on Apple GPUs.
+
+Each Q4_K or Q6_K lane reads 16 values. Keep complete 32-wide subgroups
+and only remove lanes with no work. Leave larger rows, other adapters and
+the power-of-two workgroup reduction alone. The pipeline key includes
+the chosen size (0010).
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2055,6 +2055,16 @@
+             key.wg_size            = std::min<uint32_t>(key.wg_size, (threads + sg - 1) / sg * sg);
+         }
+ 
++        // The floating-input Q4_K and Q6_K shaders also use 16 lanes per 256 values.
++        if (!key.use_mmvq && context.vendor == "apple" && context.supports_subgroups &&
++            context.min_subgroup_size == 32 && context.max_subgroup_size == 32 &&
++            (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K)) {
++            const auto k = context.src0->ne[0];
++            if (k == 1536 || k == 2048) {
++                key.wg_size = static_cast<uint32_t>(k / 16);
++            }
++        }
++
+         auto it = mul_mat_vec_pipelines.find(key);
+         if (it != mul_mat_vec_pipelines.end()) {
+             return it->second;

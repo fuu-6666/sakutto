@@ -1,0 +1,76 @@
+Process separate groups of Q6_K output rows in the two halves of a subgroup.
+
+Use all 32 lanes for the same number of original products. Preserve the
+adjacent-pair addition order seen on the measured Apple GPU. The dispatch
+guard only accepts aligned, dense, complete output tiles from the measured
+single-batch shapes. Any other layout retains the previous path.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -994,6 +994,7 @@
+     uint32_t  num_cols;
+     bool      use_mmvq;
+     bool      src_overlap;
++    bool      apple_q6_teams;
+     bool      apple_q4_teams;
+     bool      apple_serial_groups;
+     bool      apple_vec4;
+@@ -1002,6 +1003,7 @@
+     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
++               apple_q6_teams == other.apple_q6_teams &&
+                apple_q4_teams == other.apple_q4_teams &&
+                apple_serial_groups == other.apple_serial_groups &&
+                apple_vec4 == other.apple_vec4 &&
+@@ -1018,6 +1020,7 @@
+         ggml_webgpu_hash_combine(seed, key.num_cols);
+         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_q6_teams);
+         ggml_webgpu_hash_combine(seed, key.apple_q4_teams);
+         ggml_webgpu_hash_combine(seed, key.apple_serial_groups);
+         ggml_webgpu_hash_combine(seed, key.apple_vec4);
+@@ -2115,6 +2118,21 @@
+                 x->nb[1] == sizeof(float) * k && y->nb[0] == sizeof(float) && y->nb[1] == sizeof(float) * m;
+         }
+ 
++        // Only the measured Q6_K matrices have integral row tiles and fit a 1D dispatch.
++        if (key.apple_serial_groups && key.apple_vec4 && key.num_cols >= 2 && key.src0_type == GGML_TYPE_Q6_K) {
++            const auto * w = context.src0;
++            const auto * x = context.src1;
++            const auto * y = context.dst;
++            const auto k = w->ne[0];
++            const auto m = w->ne[1];
++            const bool supported = (k == 1536 && (m == 2304 || m == 107520)) || (k == 6144 && m == 1536);
++            key.apple_q6_teams = supported && (key.num_cols == 2 || key.num_cols == 3 || key.num_cols == 4) && x->nb[0] == sizeof(float) && y->type == GGML_TYPE_F32 && y->ne[0] == m &&
++                x->ne[0] == k && x->ne[1] == y->ne[1] && w->ne[2] == 1 && w->ne[3] == 1 &&
++                x->ne[2] == 1 && x->ne[3] == 1 && y->ne[2] == 1 && y->ne[3] == 1 &&
++                w->nb[0] == 210 && w->nb[1] == w->nb[0] * (k / 256) &&
++                x->nb[1] == sizeof(float) * k && y->nb[0] == sizeof(float) && y->nb[1] == sizeof(float) * m;
++        }
++
+         auto it = mul_mat_vec_pipelines.find(key);
+         if (it != mul_mat_vec_pipelines.end()) {
+             return it->second;
+@@ -2266,6 +2284,10 @@
+             outputs_per_wg = key.num_cols == 2 ? 8 : key.num_cols == 3 ? 6 : 4;
+             variant += "_pair4";
+         }
++        if (key.apple_q6_teams) {
++            outputs_per_wg = key.num_cols == 2 ? 4 : key.num_cols == 3 ? 6 : 4;
++            variant += "_pair6";
++        }
+         if (wg_size != WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+             variant += "_wg" + std::to_string(wg_size);
+         }
+@@ -2276,7 +2298,7 @@
+         }
+ 
+         defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+-        if (key.apple_q4_teams) {
++        if (key.apple_q4_teams || key.apple_q6_teams) {
+             // Host dispatch counts both halves. The inner loop needs the number
+             // of outputs held by a single lane, half of the full output tile.
+             defines.push_back("APPLE_PAIR_TILE=" + std::to_string(outputs_per_wg) + "u");

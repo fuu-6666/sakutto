@@ -1,0 +1,126 @@
+Accumulate four independent prefill rows in each FP32 vector.
+
+Keep the per-output order of multiply-adds. Restrict specialization
+to measured 4 by 4 tiles and unmodified F16 shared-memory values.
+The generic output binding and store layout are unchanged.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -1050,6 +1050,7 @@
+     int       vectorized;
+     int       use_subgroup_matrix;
+     bool      src_overlap;
++    bool      apple_acc4;
+     bool      apple_grid;
+     bool      apple_tile;
+     uint32_t  wg_size_n;
+@@ -1057,6 +1058,7 @@
+     bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap &&
++               apple_acc4 == other.apple_acc4 &&
+                apple_grid == other.apple_grid &&
+                apple_tile == other.apple_tile && wg_size_n == other.wg_size_n;
+     }
+@@ -1070,6 +1072,7 @@
+         ggml_webgpu_hash_combine(seed, key.vectorized);
+         ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_acc4);
+         ggml_webgpu_hash_combine(seed, key.apple_grid);
+         ggml_webgpu_hash_combine(seed, key.apple_tile);
+         ggml_webgpu_hash_combine(seed, key.wg_size_n);
+@@ -2299,6 +2302,8 @@
+                          WEBGPU_MUL_MAT_WG_SIZE_M == 8 && WEBGPU_MUL_MAT_TILE_N == 4 &&
+                          WEBGPU_MUL_MAT_REG_TILE_K_QUANT == 32 && (k == 1536 || k == 2048 || k == 6144);
+ 
++        key.apple_acc4 = key.apple_tile && WEBGPU_MUL_MAT_TILE_M == 4 &&
++                         WEBGPU_MUL_MAT_TILE_N == 4 && (k == 1536 || k == 2048 || k == 6144);
+         auto it = mul_mat_fast_pipelines.find(key);
+         if (it != mul_mat_fast_pipelines.end()) {
+             return it->second;
+@@ -2405,6 +2410,10 @@
+         if (key.apple_tile) {
+             defines.push_back("APPLE_K_STEP4");
+             variant += "_apple_step4";
++            if (key.apple_acc4) {
++                defines.push_back("APPLE_ACC4");
++                variant += "_rows4";
++            }
+             if (key.apple_grid) {
+                 defines.push_back("APPLE_GRID");
+                 variant += "_column4";
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+@@ -118,7 +118,11 @@
+     let offset_m = wg_m * WORKGROUP_SIZE_M * TILE_M;
+     let offset_n = wg_n * WORKGROUP_SIZE_N * TILE_N;
+ 
++#ifdef APPLE_ACC4
++    var acc: array<vec4<f32>, 4>;
++#else
+     var acc: array<array<f32, TILE_N>, TILE_M>;
++#endif
+ 
+     for (var k_outer = 0u; k_outer < params.k; k_outer += TILE_K) {
+ 
+@@ -146,6 +150,37 @@
+         for (var k4 = 0u; k4 < TILE_K / 4u; k4++) {
+             let ai = k4 + local_m * TILE_M * (TILE_K / 4u);
+             let bi = k4 + TILE_SRC0_SHMEM / 4u + local_n * TILE_N * (TILE_K / 4u);
++#ifdef APPLE_ACC4
++            // Each vector contains four independent output rows. Preserve K order.
++            let a0 = vec4<f32>(shmem[ai + 0u * (TILE_K / 4u)]);
++            let a1 = vec4<f32>(shmem[ai + 1u * (TILE_K / 4u)]);
++            let a2 = vec4<f32>(shmem[ai + 2u * (TILE_K / 4u)]);
++            let a3 = vec4<f32>(shmem[ai + 3u * (TILE_K / 4u)]);
++            let b0 = vec4<f32>(shmem[bi + 0u * (TILE_K / 4u)]);
++            let b1 = vec4<f32>(shmem[bi + 1u * (TILE_K / 4u)]);
++            let b2 = vec4<f32>(shmem[bi + 2u * (TILE_K / 4u)]);
++            let b3 = vec4<f32>(shmem[bi + 3u * (TILE_K / 4u)]);
++            let col0 = vec4<f32>(a0[0], a1[0], a2[0], a3[0]);
++            acc[0] += col0 * b0[0];
++            acc[1] += col0 * b1[0];
++            acc[2] += col0 * b2[0];
++            acc[3] += col0 * b3[0];
++            let col1 = vec4<f32>(a0[1], a1[1], a2[1], a3[1]);
++            acc[0] += col1 * b0[1];
++            acc[1] += col1 * b1[1];
++            acc[2] += col1 * b2[1];
++            acc[3] += col1 * b3[1];
++            let col2 = vec4<f32>(a0[2], a1[2], a2[2], a3[2]);
++            acc[0] += col2 * b0[2];
++            acc[1] += col2 * b1[2];
++            acc[2] += col2 * b2[2];
++            acc[3] += col2 * b3[2];
++            let col3 = vec4<f32>(a0[3], a1[3], a2[3], a3[3]);
++            acc[0] += col3 * b0[3];
++            acc[1] += col3 * b1[3];
++            acc[2] += col3 * b2[3];
++            acc[3] += col3 * b3[3];
++#else
+             var weights: array<vec4<f16>, TILE_M>;
+             for (var i = 0u; i < TILE_M; i++) {
+                 weights[i] = shmem[ai + i * (TILE_K / 4u)];
+@@ -159,6 +194,7 @@
+                     }
+                 }
+             }
++#endif
+         }
+ #else
+         let k_end = min(TILE_K, params.k - k_outer);
+@@ -193,7 +229,11 @@
+                 let global_row = output_row_base + tm;
+                 if (global_row < params.m) {
+                     let dst_idx = dst_batch_offset + global_col * params.m + global_row;
++#ifdef APPLE_ACC4
++                    dst[dst_idx/VEC_SIZE] = acc[tn][tm];
++#else
+                     dst[dst_idx/VEC_SIZE] = store_val(acc, tn, tm);
++#endif
+                 }
+             }
+         }

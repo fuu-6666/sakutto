@@ -1,0 +1,131 @@
+Stage the four prefill columns in the threads that consume them.
+
+Preserve the original half-precision tile layout and both workgroup
+barriers. Bind four FP32 inputs only when the base and all strides
+are aligned. Other layouts keep the existing staging loop.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -1810,7 +1810,10 @@
+         const auto & limits = ctx->global_ctx->capabilities.limits;
+         shader_lib_ctx.max_wg_size = std::min(limits.maxComputeInvocationsPerWorkgroup, limits.maxComputeWorkgroupSizeX);
+         shader_lib_ctx.wg_mem_limit_bytes = limits.maxComputeWorkgroupStorageSize;
+-        pipeline = ctx->shader_lib->get_mul_mat_fast_pipeline(shader_lib_ctx, src_overlap);
++        const bool grid_aligned = !src_overlap && ggml_webgpu_tensor_misalignment(ctx, src1) % 16 == 0 &&
++                                  src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
++                                  src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
++        pipeline = ctx->shader_lib->get_mul_mat_fast_pipeline(shader_lib_ctx, src_overlap, grid_aligned);
+     }
+ 
+     uint32_t offset_src0   = (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type));
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -1050,12 +1050,14 @@
+     int       vectorized;
+     int       use_subgroup_matrix;
+     bool      src_overlap;
++    bool      apple_grid;
+     bool      apple_tile;
+     uint32_t  wg_size_n;
+ 
+     bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap &&
++               apple_grid == other.apple_grid &&
+                apple_tile == other.apple_tile && wg_size_n == other.wg_size_n;
+     }
+ };
+@@ -1068,6 +1070,7 @@
+         ggml_webgpu_hash_combine(seed, key.vectorized);
+         ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_grid);
+         ggml_webgpu_hash_combine(seed, key.apple_tile);
+         ggml_webgpu_hash_combine(seed, key.wg_size_n);
+         return seed;
+@@ -2260,7 +2263,8 @@
+         return mul_mat_vec_pipelines[key];
+     }
+ 
+-    webgpu_pipeline get_mul_mat_fast_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
++    webgpu_pipeline get_mul_mat_fast_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap,
++                                              bool grid_aligned = false) {
+         ggml_webgpu_mul_mat_pipeline_key key = {};
+         key.src0_type                        = context.src0->type;
+         key.src1_type                        = context.src1->type;
+@@ -2289,6 +2293,11 @@
+                 key.wg_size_n = cols;
+             }
+         }
++
++        // A 32-element K tile has one input vector per lane in each eight-lane row.
++        key.apple_grid = key.apple_tile && grid_aligned &&
++                         WEBGPU_MUL_MAT_WG_SIZE_M == 8 && WEBGPU_MUL_MAT_TILE_N == 4 &&
++                         WEBGPU_MUL_MAT_REG_TILE_K_QUANT == 32 && (k == 1536 || k == 2048 || k == 6144);
+ 
+         auto it = mul_mat_fast_pipelines.find(key);
+         if (it != mul_mat_fast_pipelines.end()) {
+@@ -2396,6 +2405,10 @@
+         if (key.apple_tile) {
+             defines.push_back("APPLE_K_STEP4");
+             variant += "_apple_step4";
++            if (key.apple_grid) {
++                defines.push_back("APPLE_GRID");
++                variant += "_column4";
++            }
+             if (key.wg_size_n != WEBGPU_MUL_MAT_WG_SIZE_N) {
+                 variant += "_wn" + std::to_string(key.wg_size_n);
+             }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
+@@ -65,7 +65,9 @@
+ 
+ #ifndef MUL_MAT_ID
+ #ifdef INIT_SRC1_SHMEM_FLOAT
+-#ifdef APPLE_K_STEP4
++#ifdef APPLE_GRID
++// The consuming threads stage the corresponding four columns in main.
++#elif defined(APPLE_K_STEP4)
+ fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
+     for (var elem_idx = thread_id * 4u; elem_idx < TILE_SRC1_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE * 4u) {
+         let global_n = offset_n + elem_idx / TILE_K;
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+@@ -45,7 +45,11 @@
+ #define DST_BINDING 1
+ #else
+ @group(0) @binding(0) var<storage, read_write> src0: array<SRC0_TYPE>; // M rows, K columns
++#ifdef APPLE_GRID
++@group(0) @binding(1) var<storage, read_write> src1: array<vec4<f32>>; // K rows, N columns (transposed)
++#else
+ @group(0) @binding(1) var<storage, read_write> src1: array<SRC1_TYPE>; // K rows, N columns (transposed)
++#endif
+ #define DST_BINDING 2
+ #endif
+ 
+@@ -120,7 +124,21 @@
+ 
+         // see mul_mat_decls.tmpl
+         init_shmem_src0(thread_id, src0_batch_offset, offset_m, k_outer);
++#ifdef APPLE_GRID
++        // Eight consecutive threads load the 32 K values for each of four columns.
++        // Pad only the final partial column tile, just as in the generic kernel.
++        for (var j = 0u; j < 4u; j++) {
++            let global_n = output_col_base + j;
++            var x = vec4<f16>(0.0h);
++            if (global_n < params.n) {
++                let idx = src1_batch_offset + global_n * params.stride_11 + k_outer + local_m * 4u;
++                x = vec4<f16>(src1[idx / 4u]);
++            }
++            shmem[TILE_SRC0_SHMEM / 4u + (local_n * 4u + j) * 8u + local_m] = x;
++        }
++#else
+         init_shmem_src1(thread_id, src1_batch_offset, offset_n, k_outer);
++#endif
+ 
+         workgroupBarrier();
+ 

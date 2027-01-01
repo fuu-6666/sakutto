@@ -1,0 +1,187 @@
+Load four aligned floating inputs per read on the Apple single-subgroup path.
+
+Keep accumulator and lane order unchanged. Select the vector binding
+only for non-overlapping, aligned inputs with the tested dimensions.
+The fallback uses the existing scalar binding and its own pipeline.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -986,11 +986,13 @@
+     uint32_t  num_cols;
+     bool      use_mmvq;
+     bool      src_overlap;
++    bool      apple_vec4;
+     uint32_t  wg_size;
+ 
+     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
++               apple_vec4 == other.apple_vec4 &&
+                wg_size == other.wg_size;
+     }
+ };
+@@ -1004,6 +1006,7 @@
+         ggml_webgpu_hash_combine(seed, key.num_cols);
+         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_vec4);
+         ggml_webgpu_hash_combine(seed, key.wg_size);
+         return seed;
+     }
+@@ -2031,7 +2034,8 @@
+         return quantize_q8_pipelines[key];
+     }
+ 
+-    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
++    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap,
++                                             bool src1_aligned = false) {
+         ggml_webgpu_mul_mat_vec_pipeline_key key = {};
+         key.src0_type                            = context.src0->type;
+         key.src1_type                            = context.src1->type;
+@@ -2067,6 +2071,7 @@
+             if (!key.src_overlap && key.src1_type == GGML_TYPE_F32 && key.num_cols >= 1 && key.num_cols <= 4 &&
+                 (k == 1536 || k == 2048 || k == 6144)) {
+                 key.wg_size = 32;
++                key.apple_vec4 = src1_aligned && key.num_cols >= 2;
+             }
+         }
+ 
+@@ -2194,6 +2199,10 @@
+             defines.push_back("MMVQ");
+             defines.push_back("Q8_1_T");
+         }
++        if (key.apple_vec4) {
++            defines.push_back("APPLE_K_VEC4");
++            variant += "_av4";
++        }
+         if (wg_size != WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+             variant += "_wg" + std::to_string(wg_size);
+         }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -1800,7 +1800,11 @@
+         if (use_mmvq) {
+             ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
+         }
+-        pipeline = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap);
++        // The binding's base and all column/batch strides must address complete vec4<f32> values.
++        const bool src1_aligned = !src_overlap && ggml_webgpu_tensor_misalignment(ctx, src1) % 16 == 0 &&
++                                  src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
++                                  src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
++        pipeline = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, src_overlap, src1_aligned);
+     } else {
+         pipeline = ctx->shader_lib->get_mul_mat_fast_pipeline(shader_lib_ctx, src_overlap);
+     }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -49,7 +49,11 @@
+ #define DST_BINDING 1
+ #else
+ @group(0) @binding(0) var<storage, read_write> src0: array<SRC0_TYPE>;
++#ifdef APPLE_K_VEC4
++@group(0) @binding(1) var<storage, read_write> src1: array<vec4<f32>>;
++#else
+ @group(0) @binding(1) var<storage, read_write> src1: array<SRC1_TYPE>;
++#endif
+ #define DST_BINDING 2
+ #endif
+ 
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+@@ -624,6 +624,16 @@
+ 
+     for (var block = block_group; block < num_blocks; block += num_block_groups) {
+         let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
++#ifdef APPLE_K_VEC4
++        var x_block: array<mat4x4<f32>, NUM_COLS>;
++        for (var col = 0u; col < NUM_COLS;col += 1) {
++            let col_base = x_base + col * params.stride_11;
++            x_block[col][0] = SRC1[(col_base + 0u) / 4u];
++            x_block[col][1] = SRC1[(col_base + 32u) / 4u];
++            x_block[col][2] = SRC1[(col_base + 128u) / 4u];
++            x_block[col][3] = SRC1[(col_base + 160u) / 4u];
++        }
++#else
+         var x_block: array<array<f32, 16>, NUM_COLS>;
+         for (var col = 0u; col < NUM_COLS;col += 1) {
+             let col_base = x_base + col * params.stride_11;
+@@ -634,6 +644,7 @@
+                 x_block[col][i + 12u] = f32(SRC1[col_base + 160u + i]);
+             }
+         }
++#endif
+ 
+         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+             let output_row = row_base + row;
+@@ -673,6 +684,16 @@
+                     for (var i = 0u; i < 4u; i++) {
+                         let q1b = byte_of(q1_u32, i);
+                         let q2b = byte_of(q2_u32, i);
++#ifdef APPLE_K_VEC4
++                        dot[0] += x_block[col][0][i] * f32(q1b & 0x0Fu);
++                        dot[1] += x_block[col][1][i] * f32(q1b >> 4u);
++                        dot[2] += x_block[col][2][i] * f32(q2b & 0x0Fu);
++                        dot[3] += x_block[col][3][i] * f32(q2b >> 4u);
++                        sumx[0] += x_block[col][0][i];
++                        sumx[1] += x_block[col][1][i];
++                        sumx[2] += x_block[col][2][i];
++                        sumx[3] += x_block[col][3][i];
++#else
+                         dot[0] += x_block[col][i] * f32(q1b & 0x0Fu);
+                         dot[1] += x_block[col][i + 4u] * f32(q1b >> 4u);
+                         dot[2] += x_block[col][i + 8u] * f32(q2b & 0x0Fu);
+@@ -681,6 +702,7 @@
+                         sumx[1] += x_block[col][i + 4u];
+                         sumx[2] += x_block[col][i + 8u];
+                         sumx[3] += x_block[col][i + 12u];
++#endif
+                     }
+ 
+                     acc[col][row] += d * (dot[0] * scale0 + dot[1] * scale1 + dot[2] * scale2 + dot[3] * scale3)
+@@ -837,6 +859,16 @@
+ 
+     for (var block = block_group; block < num_blocks; block += num_block_groups) {
+         let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
++#ifdef APPLE_K_VEC4
++        var x_block: array<mat4x4<f32>, NUM_COLS>;
++        for (var col = 0u; col < NUM_COLS;col += 1) {
++            let col_base = x_base + col * params.stride_11;
++            x_block[col][0] = SRC1[(col_base + 0u) / 4u];
++            x_block[col][1] = SRC1[(col_base + 32u) / 4u];
++            x_block[col][2] = SRC1[(col_base + 64u) / 4u];
++            x_block[col][3] = SRC1[(col_base + 96u) / 4u];
++        }
++#else
+         var x_block: array<array<f32, 16>, NUM_COLS>;
+         for (var col = 0u; col < NUM_COLS;col += 1) {
+             let col_base = x_base + col * params.stride_11;
+@@ -847,6 +879,7 @@
+                 x_block[col][l + 12u] = f32(SRC1[col_base + 96u + l]);
+             }
+         }
++#endif
+         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+             let output_row = row_base + row;
+             if (output_row < params.m) {
+@@ -877,10 +910,17 @@
+                         let dq2 = f32(i32((q1b >> 4u) | (qhb & 0x30u)) - 32);
+                         let dq3 = f32(i32((q2b >> 4u) | ((qhb & 0xC0u) >> 2u)) - 32);
+ 
++#ifdef APPLE_K_VEC4
++                        sums[0] += x_block[col][0][l] * dq0;
++                        sums[1] += x_block[col][1][l] * dq1;
++                        sums[2] += x_block[col][2][l] * dq2;
++                        sums[3] += x_block[col][3][l] * dq3;
++#else
+                         sums[0] += x_block[col][l] * dq0;
+                         sums[1] += x_block[col][l + 4u] * dq1;
+                         sums[2] += x_block[col][l + 8u] * dq2;
+                         sums[3] += x_block[col][l + 12u] * dq3;
++#endif
+                     }
+ 
+                     acc[col][row] += d * (sums[0] * f32(sc0) + sums[1] * f32(sc2) +

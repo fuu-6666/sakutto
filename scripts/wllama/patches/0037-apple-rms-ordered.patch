@@ -1,0 +1,244 @@
+Use vector loads while retaining the scalar RMS reduction tree on Apple.
+
+Use one quarter of the original lane count for full-width aligned
+rows with a single broadcast weight vector. Store the partial squares
+before the first addition. Preserve the original pairings down to a
+single scalar sum. Keep the generic shader for other widths, overlap,
+unsupported adapters or a different reference workgroup size.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -2818,7 +2818,31 @@
+     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+ 
+     const bool      src_overlap = ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, rn_src, mul_src);
+-    webgpu_pipeline pipeline    = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap);
++    // Only full, aligned F32 rows with a single broadcast weight vector are eligible.
++    // Preserve the scalar shader for partially overlapping bindings and other adapters.
++    uint32_t apple_wg_size = 0;
++    const auto & caps      = ctx->global_ctx->capabilities;
++    const auto width       = rn_src->ne[0];
++    if (ctx->global_ctx->vendor == "apple" && caps.supports_subgroups &&
++        caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32 && !src_overlap &&
++        (width == 128 || width == 1536) && dst->ne[0] == width && mul_src->ne[0] == width &&
++        mul_src->ne[1] == 1 && mul_src->ne[2] == 1 && mul_src->ne[3] == 1 &&
++        !ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, mul_src, dst) &&
++        (ggml_webgpu_tensor_equal(rn_src, dst) ||
++         !ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, rn_src, dst))) {
++        const auto aligned = [&](const ggml_tensor * t) {
++            return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) &&
++                   t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0 &&
++                   ggml_webgpu_tensor_misalignment(ctx, t) % 16 == 0;
++        };
++        const uint32_t threads = width == 128 ? 32 : 256;
++        if (aligned(rn_src) && aligned(mul_src) && aligned(dst) &&
++            threads <= caps.limits.maxComputeWorkgroupSizeX &&
++            threads <= caps.limits.maxComputeInvocationsPerWorkgroup) {
++            apple_wg_size = threads;
++        }
++    }
++    webgpu_pipeline pipeline = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap, apple_wg_size);
+     auto *          decisions   = static_cast<ggml_webgpu_rms_norm_mul_shader_decisions *>(pipeline.context.get());
+ 
+     if (decisions->src_overlap) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -301,10 +301,12 @@
+ struct ggml_webgpu_rms_norm_mul_pipeline_key {
+     bool inplace;      // rn_src == dst
+     bool overlap;      // mul_src == dst
++    uint32_t apple_wg_size;
+     bool src_overlap;  // rn_src binding overlaps mul_src binding
+ 
+     bool operator==(const ggml_webgpu_rms_norm_mul_pipeline_key & other) const {
+-        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap;
++        return inplace == other.inplace && overlap == other.overlap && src_overlap == other.src_overlap &&
++               apple_wg_size == other.apple_wg_size;
+     }
+ };
+ 
+@@ -314,6 +316,7 @@
+         ggml_webgpu_hash_combine(seed, key.inplace);
+         ggml_webgpu_hash_combine(seed, key.overlap);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.apple_wg_size);
+         return seed;
+     }
+ };
+@@ -2800,11 +2803,13 @@
+         return unary_pipelines[key];
+     }
+ 
+-    webgpu_pipeline get_rms_norm_mul_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
++    webgpu_pipeline get_rms_norm_mul_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap,
++                                               uint32_t apple_wg_size = 0) {
+         ggml_webgpu_rms_norm_mul_pipeline_key key = {};
+         key.inplace                               = ggml_webgpu_tensor_equal(context.src0, context.dst);
+         key.overlap                               = ggml_webgpu_tensor_equal(context.src1, context.dst);
+         key.src_overlap                           = src_overlap;
++        key.apple_wg_size                         = context.max_wg_size == 1024 ? apple_wg_size : 0;
+ 
+         auto it = rms_norm_mul_pipelines.find(key);
+         if (it != rms_norm_mul_pipelines.end()) {
+@@ -2826,11 +2831,19 @@
+             variant += "_src_overlap";
+         }
+ 
+-        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
++        const uint32_t wg_size = key.apple_wg_size != 0 ? key.apple_wg_size : context.max_wg_size;
++        if (key.apple_wg_size != 0) {
++            defines.push_back("APPLE_RMS");
++            if (key.apple_wg_size == 256) {
++                defines.push_back("APPLE_RMS_WIDE");
++            }
++            variant += "_apple_vec4_wg" + std::to_string(wg_size);
++        }
++        defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
+ 
+         auto processed                  = preprocessor.preprocess(wgsl_rms_norm_mul, defines);
+         auto pipeline_decisions         = std::make_shared<ggml_webgpu_rms_norm_mul_shader_decisions>();
+-        pipeline_decisions->wg_size     = context.max_wg_size;
++        pipeline_decisions->wg_size     = wg_size;
+         pipeline_decisions->inplace     = key.inplace;
+         pipeline_decisions->overlap     = key.overlap;
+         pipeline_decisions->src_overlap = key.src_overlap;
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/rms_norm_mul.wgsl
+@@ -1,4 +1,41 @@
+-#ifdef OVERLAP
++#ifdef APPLE_RMS
++enable subgroups;
++#ifdef INPLACE
++
++@group(0) @binding(0)
++var<storage, read_write> rn_src: array<vec4<f32>>;
++
++@group(0) @binding(1)
++var<storage, read_write> mul_src: array<vec4<f32>>;
++
++@group(0) @binding(2)
++var<uniform> params: Params;
++
++fn update(rn_src_offset: u32, dst_offset: u32, scale: f32, mul_src_offset: u32) {
++    rn_src[dst_offset] = scale * rn_src[rn_src_offset] * mul_src[mul_src_offset];
++}
++
++#else
++
++@group(0) @binding(0)
++var<storage, read_write> rn_src: array<vec4<f32>>;
++
++@group(0) @binding(1)
++var<storage, read_write> mul_src: array<vec4<f32>>;
++
++@group(0) @binding(2)
++var<storage, read_write> dst: array<vec4<f32>>;
++
++@group(0) @binding(3)
++var<uniform> params: Params;
++
++fn update(rn_src_offset: u32, dst_offset: u32, scale: f32, mul_src_offset: u32) {
++    dst[dst_offset] = scale * rn_src[rn_src_offset] * mul_src[mul_src_offset];
++}
++
++#endif
++
++#elif OVERLAP
+ 
+ @group(0) @binding(0)
+ var<storage, read_write> rn_src: array<f32>;
+@@ -93,13 +130,22 @@
+     eps: f32
+ };
+ 
++#ifdef APPLE_RMS
++var<workgroup> scratch: array<vec4<f32>, WG_SIZE>;
++
++@compute @workgroup_size(WG_SIZE)
++fn main(@builtin(workgroup_id) wid: vec3<u32>,
++        @builtin(num_workgroups) num_wg: vec3<u32>,
++        @builtin(local_invocation_id) lid: vec3<u32>,
++        @builtin(subgroup_invocation_id) lane: u32) {
++#else
+ var<workgroup> scratch: array<f32, WG_SIZE>;
+ 
+ @compute @workgroup_size(WG_SIZE)
+ fn main(@builtin(workgroup_id) wid: vec3<u32>,
+         @builtin(num_workgroups) num_wg: vec3<u32>,
+         @builtin(local_invocation_id) lid: vec3<u32>) {
+-
++#endif
+     // one workgroup per row
+     var i = wid.x + wid.y * num_wg.x;
+     if (i >= params.ne1 * params.ne2 * params.ne3) {
+@@ -113,6 +159,60 @@
+     let i_mul_src_row = params.offset_mul_src + (i3 % params.mul_src_ne3) * params.stride_mul_src3 + (i2 % params.mul_src_ne2) * params.stride_mul_src2 + (i1 % params.mul_src_ne1) * params.stride_mul_src1;
+     let i_dst_row = params.offset_dst + i3 * params.stride_dst3 + i2 * params.stride_dst2 + i1 * params.stride_dst1;
+ 
++#ifdef APPLE_RMS
++    // Pack adjacent original lanes, preserving the 1024-wide scalar stride.
++#ifdef APPLE_RMS_WIDE
++    for (var v = lid.x; v < 256u; v += 256u) {
++        var part = vec4<f32>(0.0);
++        for (var col = v; col < params.ne0 / 4u; col += 256u) {
++            part += pow(rn_src[i_rn_src_row / 4u + col], vec4<f32>(2.0));
++        }
++        scratch[v] = part;
++    }
++    workgroupBarrier();
++    for (var off = 128u; off >= 16u; off >>= 1u) {
++        for (var v = lid.x; v < off; v += 256u) {
++            scratch[v] += scratch[v + off];
++        }
++        workgroupBarrier();
++    }
++#else
++    for (var v = lid.x; v < 32u; v += 32u) {
++        scratch[v] = pow(rn_src[i_rn_src_row / 4u + v], vec4<f32>(2.0));
++    }
++    workgroupBarrier();
++    for (var off = 16u; off >= 16u; off >>= 1u) {
++        for (var v = lid.x; v < off; v += 32u) {
++            scratch[v] += scratch[v + off];
++        }
++        workgroupBarrier();
++    }
++#endif
++
++    // Every subgroup reads the same 64 partial sums and finishes the original
++    // reduction in registers. Lane zero supplies the result to all 32 lanes.
++    var total = (scratch[lane / 4u + 0u][lane % 4u] + scratch[lane / 4u + 8u][lane % 4u]);
++    let delta16 = subgroupShuffleDown(total, 16u);
++    if (lane < 16u) { total += delta16; }
++    let delta8 = subgroupShuffleDown(total, 8u);
++    if (lane < 8u) { total += delta8; }
++    let delta4 = subgroupShuffleDown(total, 4u);
++    if (lane < 4u) { total += delta4; }
++    let delta2 = subgroupShuffleDown(total, 2u);
++    if (lane < 2u) { total += delta2; }
++    let delta1 = subgroupShuffleDown(total, 1u);
++    if (lane < 1u) { total += delta1; }
++    total = subgroupShuffle(total, 0u);
++    let sum = total;
++    let scale = 1.0 / sqrt(sum / f32(params.ne0) + params.eps);
++#ifdef APPLE_RMS_WIDE
++    for (var col = lid.x; col < params.ne0 / 4u; col += 256u) {
++#else
++    for (var col = lid.x; col < params.ne0 / 4u; col += 32u) {
++#endif
++        update(i_rn_src_row / 4u + col, i_dst_row / 4u + col, scale, i_mul_src_row / 4u + col);
++    }
++#else
+     let elems = (params.ne0 + WG_SIZE - 1) / WG_SIZE;
+ 
+     var sum = 0.0f;
+@@ -153,4 +253,5 @@
+         update(i_rn_src_row + col, i_dst_row + col, scale, i_mul_src_row + col % params.mul_src_ne0);
+         col += WG_SIZE;
+     }
+-}
++#endif
++}

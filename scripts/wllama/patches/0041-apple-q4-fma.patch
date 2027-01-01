@@ -1,0 +1,92 @@
+Decode Q4_K integers once for aligned multi-column Apple matrix-vector products.
+
+Use the existing 32-lane specialization only. The unpacked integers are
+exactly representable, and the dot products use FP32. The operand order
+was checked with isolated products and dense vectors on an Apple M1.
+Single-column, unaligned and non-Apple dispatches use the old path.
+
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2228,6 +2228,10 @@
+         }
+         if (key.apple_vec4) {
+             defines.push_back("APPLE_K_VEC4");
++            if (key.apple_serial_groups && key.src0_type == GGML_TYPE_Q4_K) {
++                defines.push_back("APPLE_Q4_FMA");
++                variant += "_q4fma";
++            }
+             // Q4_K uses 144-byte blocks. All offsets/strides are expressed
+             // in blocks, so each header and payload packet is 16-byte aligned.
+             if (key.apple_serial_groups && key.src0_type == GGML_TYPE_Q4_K) {
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+@@ -601,6 +601,16 @@
+ #define BLOCK_SIZE 256
+ #define BLOCK_SIZE_BYTES 144
+ #define THREADS_PER_BLOCK 16
++#ifdef APPLE_Q4_FMA
++// 0x6400 is 1024 in binary16. Low mantissa bits add the exact payload.
++// Unpack before subtracting the bias, then use FP32 throughout.
++fn k_block_integers(u: u32) -> vec4<f32> {
++    let x = unpack2x16float((u & 0x003f003fu) | 0x64006400u);
++    let y = unpack2x16float(((u >> 8u) & 0x003f003fu) | 0x64006400u);
++    return vec4<f32>(x, y).xzyw - vec4<f32>(1024.0);
++}
++#endif
++
+ fn accumulate_vec_dot(thread_id: u32, row_base: u32, src0_batch_offset: u32, src1_idx_base: u32) -> array<array<f32, OUTPUTS_PER_WG>, NUM_COLS> {
+     var acc: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
+ 
+@@ -694,6 +704,42 @@
+                 let q2_u32 = load_u32_at_src0_aligned(block_byte_base + 80u + q_offset);
+ #endif
+ 
++#ifdef APPLE_Q4_FMA
++                // Decode the weights once per row. Explicit FP32 products follow
++                // the measured M1 order. Other compiler versions can round differently.
++                let z0 = k_block_integers(q1_u32 & 0x0f0f0f0fu);
++                let z1 = k_block_integers((q1_u32 >> 4u) & 0x0f0f0f0fu);
++                let z2 = k_block_integers(q2_u32 & 0x0f0f0f0fu);
++                let z3 = k_block_integers((q2_u32 >> 4u) & 0x0f0f0f0fu);
++                for (var col = 0u; col < NUM_COLS; col += 1) {
++                    var dot = vec4<f32>(0.0, 0.0, 0.0, 0.0);
++                    var sumx = vec4<f32>(0.0, 0.0, 0.0, 0.0);
++                    dot[0] = fma(x_block[col][0][3], z0[3],
++                        fma(x_block[col][0][2], z0[2],
++                            fma(x_block[col][0][1], z0[1], x_block[col][0][0] * z0[0])));
++                    dot[1] = fma(x_block[col][1][3], z1[3],
++                        fma(x_block[col][1][2], z1[2],
++                            fma(x_block[col][1][1], z1[1], x_block[col][1][0] * z1[0])));
++                    dot[2] = fma(x_block[col][2][3], z2[3],
++                        fma(x_block[col][2][2], z2[2],
++                            fma(x_block[col][2][1], z2[1], x_block[col][2][0] * z2[0])));
++                    dot[3] = fma(x_block[col][3][3], z3[3],
++                        fma(x_block[col][3][2], z3[2],
++                            fma(x_block[col][3][1], z3[1], x_block[col][3][0] * z3[0])));
++                    sumx[0] = x_block[col][0][0] + x_block[col][0][1] + x_block[col][0][2] + x_block[col][0][3];
++                    sumx[1] = x_block[col][1][0] + x_block[col][1][1] + x_block[col][1][2] + x_block[col][1][3];
++                    sumx[2] = x_block[col][2][0] + x_block[col][2][1] + x_block[col][2][2] + x_block[col][2][3];
++                    sumx[3] = x_block[col][3][0] + x_block[col][3][1] + x_block[col][3][2] + x_block[col][3][3];
++
++                    acc[col][row] = fma(-dmin,
++                        fma(sumx[3], min3,
++                            fma(sumx[2], min2,
++                                fma(sumx[1], min1, sumx[0] * min0))), (acc[col][row] + d *
++                                    fma(dot[3], scale3,
++                                        fma(dot[1], scale1,
++                                            fma(dot[2], scale2, dot[0] * scale0)))));
++                }
++#else
+                 for (var col = 0u;col < NUM_COLS;col += 1) {
+                     var dot = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                     var sumx = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+@@ -724,6 +770,7 @@
+                     acc[col][row] += d * (dot[0] * scale0 + dot[1] * scale1 + dot[2] * scale2 + dot[3] * scale3)
+                               - dmin * (sumx[0] * min0 + sumx[1] * min1 + sumx[2] * min2 + sumx[3] * min3);
+                 }
++#endif
+             }
+         }
+     }

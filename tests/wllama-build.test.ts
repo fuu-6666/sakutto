@@ -152,7 +152,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(() => assertWave64ProbePlacement(extraCloser)).toThrow(/extra closing brace/);
   });
 
-  it('shrinks the mat-vec workgroup only for NVIDIA Q4_K and Q6_K with subgroups', () => {
+  it('limits the integer mat-vec workgroup change to NVIDIA Q4_K and Q6_K with subgroups', () => {
     const patch = readFileSync(
       new URL('../scripts/wllama/patches/0010-webgpu-mat-vec-workgroup.patch', import.meta.url),
       'utf8',
@@ -166,6 +166,24 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(patch).toContain('ggml_webgpu_hash_combine(seed, key.wg_size);');
     expect(patch).toContain('variant += "_wg" + std::to_string(wg_size);');
     expect(patch).not.toContain('mul_mat_vec.wgsl');
+  });
+
+  it('keeps the Apple short-row workgroup on the 32-wide floating-input k-quant path', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0028-apple-mat-vec-workgroup.patch', import.meta.url),
+      'utf8',
+    );
+    expect(patch).toContain(
+      '!key.use_mmvq && context.vendor == "apple" && context.supports_subgroups',
+    );
+    expect(patch).toContain('context.min_subgroup_size == 32 && context.max_subgroup_size == 32');
+    expect(patch).toContain('key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K');
+    expect(patch).toContain('if (k == 1536 || k == 2048)');
+    expect(patch).toContain('key.wg_size = static_cast<uint32_t>(k / 16);');
+    expect(patch.indexOf('key.wg_size = static_cast')).toBeLessThan(
+      patch.indexOf('mul_mat_vec_pipelines.find(key)'),
+    );
+    expect(patch).not.toContain('wgsl-shaders/');
   });
 
   it('scans for the largest logit only when the sampler chain can return nothing else', () => {
