@@ -723,7 +723,7 @@ export class EngineHost {
     const manager = new ModelManager({
       store,
       createRuntime: (file, chosen, id) =>
-        createWllamaRuntime(file, chosen, useApplePageOrder(id, chosen, orderGpu)),
+        createWllamaRuntime(file, chosen, useApplePageOrder(id, chosen, orderGpu), orderGpu),
       onStatus: (status) => this.publishModelStatus(status),
     });
     this.folderSession = new SharedFolderSession(store, manager);
@@ -785,7 +785,7 @@ export class EngineHost {
       }
       selectionState.current = result.selection;
       this.gpuDiagnostic = mergeGpuDiagnostic(
-        lastGpuDiagnostic(),
+        lastGpuDiagnostic() ?? orderGpu,
         this.gpuDiagnostic?.error,
         lastWebGpuLoadLog(),
       );
@@ -1188,12 +1188,19 @@ export class EngineHost {
         loaded = await services.load(controller.signal);
       }
       if (controller.signal.aborted) return;
+      // resetCapabilityProbe() may have cleared the module's current adapter before load.
+      const adapterKey =
+        loaded.runtime.backend === 'webgpu' && !this.customServices
+          ? webGpuAdapterFingerprint(this.gpuDiagnostic)
+          : undefined;
       const skipWarmup =
-        !this.customServices && isWarmupVerified(this.activeModelId, loaded.runtime.backend);
+        !this.customServices &&
+        isWarmupVerified(this.activeModelId, loaded.runtime.backend, adapterKey);
       if (!skipWarmup) {
         try {
           await warmup(loaded.runtime, 'ja', controller.signal);
-          if (!this.customServices) markWarmupVerified(this.activeModelId, loaded.runtime.backend);
+          if (!this.customServices)
+            markWarmupVerified(this.activeModelId, loaded.runtime.backend, adapterKey);
         } catch (error) {
           if (controller.signal.aborted) throw error;
           if (!isDegenerateWarmup(error)) {

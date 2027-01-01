@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sakutto ・ Wave32 A/B</title>
+    <style>
+      :root {
+        font:
+          15px/1.7 system-ui,
+          sans-serif;
+        color: #19302f;
+        background: #f1f5f4;
+        --ink: #0c6259;
+      }
+      body {
+        max-width: 850px;
+        margin: 42px auto;
+        padding: 0 20px;
+      }
+      main,
+      section {
+        background: white;
+        border-radius: 14px;
+        padding: 24px;
+        margin: 18px 0;
+        border: 1px solid #dae5e3;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0 0 10px;
+      }
+      h1 {
+        font-size: 28px;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      header b {
+        color: var(--ink);
+        letter-spacing: 0.12em;
+      }
+      button,
+      select {
+        font: inherit;
+        border-radius: 8px;
+        border: 1px solid #b4cbc7;
+        background: white;
+        padding: 8px 14px;
+        color: #174a47;
+      }
+      button {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+      #run {
+        background: var(--ink);
+        color: white;
+        border-color: var(--ink);
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 16px;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        padding: 9px 6px;
+        text-align: right;
+        border-bottom: 1px solid #dae5e3;
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+      }
+      small,
+      th {
+        color: #49635f;
+        font-size: 13px;
+      }
+      #state {
+        font-weight: 600;
+        color: var(--ink);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      #state[data-error] {
+        color: #a53522;
+      }
+      progress {
+        width: 100%;
+        accent-color: var(--ink);
+        height: 9px;
+      }
+      pre {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font: 14px/1.7 system-ui;
+      }
+      a {
+        color: var(--ink);
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      #total {
+        font-size: 19px;
+        font-weight: 700;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <b>SAKUTTO　/　WEBGPU</b>
+      <h1>Wave32 比較テスト</h1>
+      <p>
+        同じモデルで固定の英文32件を翻訳します。A は専用処理をオフ、B は自動判定です。<br />モデルの準備時間は除き、翻訳キャッシュを使わずに測ります。
+      </p>
+    </header>
+    <main>
+      <h2>1　検証専用の Chrome プロファイルで準備</h2>
+      <p>
+        <a href="options.html" target="_blank" rel="noopener">設定</a> でブラウザー内の PLaMo
+        モデルを用意してください。実行ごとに翻訳エンジンを再起動します。他の翻訳・ダウンロードを終了し、このタブを手前に置いてください。
+      </p>
+      <div class="controls">
+        <select id="target" aria-label="検証する GPU">
+          <option value="auto">GPU を自動判定</option>
+          <option value="nvidia">NVIDIA（RTX など）</option>
+          <option value="apple">Apple Silicon（M2 以降など）</option>
+        </select>
+        <select id="plan" aria-label="試行数">
+          <option value="ABBA">簡易　2組・4回</option>
+          <option value="ABBABAABABBA">詳細　6組・12回</option>
+        </select>
+        <button type="button" id="run">比較を開始</button
+        ><button type="button" id="stop" disabled>中止</button>
+      </div>
+      <small
+        >対象の実機で実行してください。Apple では A・B ともに翻訳順序の設定を維持します。</small
+      >
+    </main>
+    <section>
+      <h2>2　計測結果</h2>
+      <b id="gpu"></b>
+      <progress id="progress" value="0" max="4"></progress>
+      <p role="status" id="state">待機中</p>
+      <p id="total"></p>
+      <table>
+        <thead>
+          <tr>
+            <th>試行</th>
+            <th>Wave32</th>
+            <th>最初の1件</th>
+            <th>全体</th>
+            <th>完了</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <small
+        >時間はミリ秒。初訳は最初の訳文が確定した時点です。Wave32
+        は専用演算が選択可能かを示します。</small
+      >
+      <details>
+        <summary>訳の比較（端末内のみ）</summary>
+        <pre id="review"></pre>
+      </details>
+    </section>
+    <section>
+      <h2>3　結果の共有</h2>
+      <p>
+        自動送信はありません。保存する JSON
+        には計測値、GPU世代、モデル、訳の相違件数などが入ります。原文・訳文・個人の閲覧内容は含みません。
+      </p>
+      <button id="save" disabled>結果を JSON で保存</button>
+    </section>
+    <script type="module" src="wave32.mjs"></script>
+  </body>
+</html>

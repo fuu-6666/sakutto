@@ -3,7 +3,14 @@ import { isRecord } from './object';
 
 export { gpuFailureExcerpt } from '@sakutto/runtime-wllama/gpu-log';
 
-export type WebGpuDebugProfile = 'off' | 'amd-rdna3' | 'intel-arc' | 'no-f16' | 'reject-max-limits';
+export type WebGpuDebugProfile =
+  | 'off'
+  | 'amd-rdna3'
+  | 'intel-arc'
+  | 'no-f16'
+  | 'reject-max-limits'
+  | 'nvidia-wave32-off'
+  | 'apple-wave32-off';
 
 export type CorrectnessProbeStatus = 'ok' | 'failed' | 'subgroups-disabled';
 export type WideShuffleStatus = 'ok' | 'bad' | 'skip';
@@ -19,6 +26,8 @@ const DEBUG_PROFILES: ReadonlySet<string> = new Set<WebGpuDebugProfile>([
   'intel-arc',
   'no-f16',
   'reject-max-limits',
+  'nvidia-wave32-off',
+  'apple-wave32-off',
 ]);
 
 const REJECT_MAX_NOTE = 'debug: reject adapter-max requestDevice';
@@ -76,6 +85,9 @@ export interface GpuDiagnostic {
   hint: string | null;
   error: string | null;
   debugProfile: WebGpuDebugProfile | null;
+  /** Device eligibility reported by the backend after its probe, not a dispatch count. */
+  nvidiaWave32?: boolean | null;
+  appleWave32?: boolean | null;
   correctnessProbe: CorrectnessProbeStatus | null;
   correctnessProbeMs: number | null;
   correctnessProbeSubgroupSize: number | null;
@@ -320,6 +332,8 @@ export function isGpuDiagnostic(value: unknown): value is GpuDiagnostic {
   if (!isBooleanOrNull(value.fallbackAdapter)) return false;
   if (!isBooleanOrNull(value.shaderF16)) return false;
   if (!isBooleanOrNull(value.subgroups)) return false;
+  if (!isBooleanOrNull(value.nvidiaWave32)) return false;
+  if (!isBooleanOrNull(value.appleWave32)) return false;
   if (!isNumberOrNull(value.subgroupMinSize)) return false;
   if (!isNumberOrNull(value.subgroupMaxSize)) return false;
   if (!Array.isArray(value.features) || value.features.some((item) => typeof item !== 'string')) {
@@ -390,6 +404,8 @@ export function gpuDiagnosticFromUnknown(value: unknown): GpuDiagnostic {
     fallbackAdapter: optionalBoolean(value.fallbackAdapter),
     shaderF16: optionalBoolean(value.shaderF16),
     subgroups: optionalBoolean(value.subgroups),
+    nvidiaWave32: optionalBoolean(value.nvidiaWave32),
+    appleWave32: optionalBoolean(value.appleWave32),
     subgroupMinSize: optionalNumber(value.subgroupMinSize),
     subgroupMaxSize: optionalNumber(value.subgroupMaxSize),
     features: stringList(value.features),
@@ -420,6 +436,8 @@ export function gpuDiagnosticFromUnknown(value: unknown): GpuDiagnostic {
 }
 
 export function parseWebGpuLog(text: string | readonly string[] | null | undefined): {
+  nvidiaWave32: boolean | null;
+  appleWave32: boolean | null;
   deviceStage: string | null;
   deviceFeatures: string[];
   deviceMaxBufferSize: number | null;
@@ -439,7 +457,7 @@ export function parseWebGpuLog(text: string | readonly string[] | null | undefin
       joined,
     );
   const probeOk =
-    /ggml_webgpu: correctness probe: ok subgroups=(true|false) subgroup_size=(\d+) add=\d+ ms=([0-9.]+)/iu.exec(
+    /ggml_webgpu: correctness probe: ok (?:vendor=\S* )?subgroups=(true|false) subgroup_size=(\d+) add=\d+ ms=([0-9.]+)/iu.exec(
       joined,
     );
   const probeExtra = /f16=\d+ matmul=\d+ sgadd=\d+ wide_shuffle=(ok|bad|skip) vec=(on|off)/iu.exec(
@@ -456,7 +474,11 @@ export function parseWebGpuLog(text: string | readonly string[] | null | undefin
   if (probeFailed) correctnessProbe = 'failed';
   else if (probeDisabled || probeOk?.[1] === 'false') correctnessProbe = 'subgroups-disabled';
   else if (probeOk) correctnessProbe = 'ok';
+  const decision = (match: RegExpExecArray | null) =>
+    probeFailed || probeDisabled || !match ? null : match[1] === 'on';
   return {
+    nvidiaWave32: decision(/ggml_webgpu: nvidia_wave32=(on|off)\b/u.exec(joined)),
+    appleWave32: decision(/ggml_webgpu: apple_wave32=(on|off)\b/u.exec(joined)),
     deviceStage: ready?.[1] ?? null,
     deviceFeatures,
     deviceMaxBufferSize: limits ? Number(limits[1]) : null,
@@ -500,6 +522,15 @@ export function mergeGpuDiagnostic(
       }
     : { ...EMPTY_GPU_DIAGNOSTIC };
   const parsed = parseWebGpuLog(logLines ?? error ?? '');
+  if (
+    logLines ||
+    parsed.nvidiaWave32 !== null ||
+    parsed.appleWave32 !== null ||
+    parsed.correctnessProbe === 'failed'
+  ) {
+    base.nvidiaWave32 = parsed.nvidiaWave32;
+    base.appleWave32 = parsed.appleWave32;
+  }
   if (parsed.deviceStage) base.deviceStage = parsed.deviceStage;
   if (parsed.deviceFeatures.length > 0) base.deviceFeatures = parsed.deviceFeatures;
   if (parsed.deviceMaxBufferSize !== null) base.deviceMaxBufferSize = parsed.deviceMaxBufferSize;
@@ -601,6 +632,8 @@ export function formatGpuDiagnostic(diagnostic: GpuDiagnostic): string {
     line('deviceMaxBufferSize', diagnostic.deviceMaxBufferSize),
     line('deviceMaxStorageBufferBindingSize', diagnostic.deviceMaxStorageBufferBindingSize),
     line('debugProfile', diagnostic.debugProfile),
+    line('nvidiaWave32', diagnostic.nvidiaWave32),
+    line('appleWave32', diagnostic.appleWave32),
     line('correctnessProbe', diagnostic.correctnessProbe),
     line('correctnessProbeMs', diagnostic.correctnessProbeMs),
     line('correctnessProbeSubgroupSize', diagnostic.correctnessProbeSubgroupSize),

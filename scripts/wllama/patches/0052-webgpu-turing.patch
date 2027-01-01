@@ -1,5 +1,8 @@
-WebGPU: keep MMVQ accumulation order on NVIDIA Turing wave32
+WebGPU: keep MMVQ accumulation order on fixed-width NVIDIA wave32
 
+Select only after the device probe. The nvidia-wave32-off control profile disables this path.
+The apple-wave32-off control holds Apple startup order constant and disables Apple-only shaders.
+Keep the original TURING_* kernel names and do not change their arithmetic.
 Run the original waves in sequence, reducing groups of up to 32 outputs.
 Use the original shader for incomplete row groups. Include this decision in the cache key.
 Limit vector attention mask classification to the tile and read contiguous f16 V vectors.
@@ -18,24 +21,16 @@ Read four adjacent packed Q6_K words together and retain the original block trav
 diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
 --- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
 +++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
-@@ -118,6 +118,16 @@
+@@ -116,6 +116,8 @@
+     bool        supports_dot_product     = false;
+     std::string vendor;
      std::string architecture;
++    bool        nvidia_wave32 = false;
++    bool        apple_wave32  = false;
  };
  
-+template <typename Caps>
-+inline bool ggml_webgpu_is_turing_wave32(const std::string & vendor, const std::string & architecture, const Caps & caps) {
-+    return vendor == "nvidia" && architecture == "turing" && caps.supports_subgroups &&
-+           caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32;
-+}
-+
-+inline bool ggml_webgpu_is_turing_wave32(const ggml_webgpu_shader_lib_context & context) {
-+    return ggml_webgpu_is_turing_wave32(context.vendor, context.architecture, context);
-+}
-+
  struct webgpu_pipeline {
-     wgpu::ComputePipeline pipeline;
-     std::string           name;
-@@ -303,10 +313,12 @@
+@@ -303,10 +305,12 @@
      bool overlap;      // mul_src == dst
      uint32_t apple_wg_size;
      bool src_overlap;  // rn_src binding overlaps mul_src binding
@@ -49,7 +44,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
      }
  };
  
-@@ -317,6 +329,7 @@
+@@ -317,6 +321,7 @@
          ggml_webgpu_hash_combine(seed, key.overlap);
          ggml_webgpu_hash_combine(seed, key.src_overlap);
          ggml_webgpu_hash_combine(seed, key.apple_wg_size);
@@ -57,7 +52,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          return seed;
      }
  };
-@@ -999,6 +1012,7 @@
+@@ -999,6 +1004,7 @@
      bool      apple_serial_groups;
      bool      apple_vec4;
      uint32_t  wg_size;
@@ -65,7 +60,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
  
      bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
          return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
-@@ -1007,7 +1021,7 @@
+@@ -1007,7 +1013,7 @@
                 apple_q4_teams == other.apple_q4_teams &&
                 apple_serial_groups == other.apple_serial_groups &&
                 apple_vec4 == other.apple_vec4 &&
@@ -74,7 +69,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
      }
  };
  
-@@ -1025,6 +1039,7 @@
+@@ -1025,6 +1031,7 @@
          ggml_webgpu_hash_combine(seed, key.apple_serial_groups);
          ggml_webgpu_hash_combine(seed, key.apple_vec4);
          ggml_webgpu_hash_combine(seed, key.wg_size);
@@ -82,7 +77,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          return seed;
      }
  };
-@@ -2062,8 +2077,8 @@
+@@ -2062,8 +2069,8 @@
          return quantize_q8_pipelines[key];
      }
  
@@ -93,7 +88,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          ggml_webgpu_mul_mat_vec_pipeline_key key = {};
          key.src0_type                            = context.src0->type;
          key.src1_type                            = context.src1->type;
-@@ -2072,8 +2087,9 @@
+@@ -2072,8 +2079,9 @@
                               1 :
                               0;
          key.num_cols   = context.dst->ne[1];
@@ -105,7 +100,17 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          key.src_overlap = src_overlap;
          key.wg_size     = WEBGPU_MUL_MAT_VEC_WG_SIZE;
          // A k-quant thread reads 16 values of the row, so a row of K values has work for K / 16 threads.
-@@ -2136,6 +2152,20 @@
+@@ -2088,8 +2096,7 @@
+         }
+ 
+         // The floating-input Q4_K and Q6_K shaders also use 16 lanes per 256 values.
+-        if (!key.use_mmvq && context.vendor == "apple" && context.supports_subgroups &&
+-            context.min_subgroup_size == 32 && context.max_subgroup_size == 32 &&
++        if (!key.use_mmvq && context.apple_wave32 &&
+             (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K)) {
+             const auto k = context.src0->ne[0];
+             if (k == 1536 || k == 2048) {
+@@ -2136,6 +2143,20 @@
                  x->ne[2] == 1 && x->ne[3] == 1 && y->ne[2] == 1 && y->ne[3] == 1 &&
                  w->nb[0] == 210 && w->nb[1] == w->nb[0] * (k / 256) &&
                  x->nb[1] == sizeof(float) * k && y->nb[0] == sizeof(float) && y->nb[1] == sizeof(float) * m;
@@ -113,7 +118,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
 +
 +        // The wave32 shader preserves the existing stride. Only skip the read guard
 +        // if the last group has all four rows, including after a pipeline cache hit.
-+        key.turing_mmvq = key.use_mmvq && ggml_webgpu_is_turing_wave32(context) &&
++        key.turing_mmvq = key.use_mmvq && context.nvidia_wave32 &&
 +                          (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K) &&
 +                          WEBGPU_MUL_MAT_VEC_K_Q_OUTPUTS_PER_WG == 4 && context.dst->ne[0] % 4 == 0 &&
 +                          key.wg_size > 32 && key.wg_size <= 256 && key.wg_size % 32 == 0 &&
@@ -126,7 +131,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          }
  
          auto it = mul_mat_vec_pipelines.find(key);
-@@ -2323,10 +2353,14 @@
+@@ -2323,10 +2344,14 @@
              variant += "_vectorized";
          }
          defines.push_back(std::string("NUM_COLS=") + std::to_string(key.num_cols));
@@ -142,7 +147,18 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          decisions->outputs_per_wg = outputs_per_wg;
          decisions->vec_size       = key.vectorized ? 4 : 1;
  
-@@ -2913,13 +2947,17 @@
+@@ -2348,9 +2373,7 @@
+         key.use_subgroup_matrix = context.supports_subgroup_matrix;
+         key.src_overlap         = src_overlap;
+         const auto k = context.src0->ne[0];
+-        key.apple_tile = !key.use_subgroup_matrix && !key.src_overlap && context.vendor == "apple" &&
+-                         context.supports_subgroups && context.min_subgroup_size == 32 &&
+-                         context.max_subgroup_size == 32 && key.src1_type == GGML_TYPE_F32 &&
++        key.apple_tile = !key.use_subgroup_matrix && !key.src_overlap && context.apple_wave32 && key.src1_type == GGML_TYPE_F32 &&
+                          (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K) &&
+                          (k == 1536 || k == 2048 || k == 6144 || k == 2560 || k == 3072 || k == 10240);
+ 
+@@ -2913,13 +2936,17 @@
          return unary_pipelines[key];
      }
  
@@ -162,7 +178,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
  
          auto it = rms_norm_mul_pipelines.find(key);
          if (it != rms_norm_mul_pipelines.end()) {
-@@ -2941,13 +2979,17 @@
+@@ -2941,13 +2968,17 @@
              variant += "_src_overlap";
          }
  
@@ -181,12 +197,12 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          }
          defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
  
-@@ -3209,6 +3251,21 @@
+@@ -3209,6 +3240,21 @@
              if (!ggml_webgpu_adapter_is_amd(context.vendor, context.architecture)) {
                  defines.push_back("SKIP_MASKED_TILES");
                  variant += "_skipmt";
 +                // The tile shader reads adjacent V vectors across the subgroup.
-+                if (ggml_webgpu_is_turing_wave32(context) && key.common.has_mask &&
++                if (context.nvidia_wave32 && key.common.has_mask &&
 +                    key.common.v_type == GGML_TYPE_F16 && !kv_overlap &&
 +                    key.common.head_dim_v == context.max_subgroup_size * 4) {
 +                    defines.push_back("TURING_TILE_V");
@@ -203,12 +219,22 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
              }
          } else {
              shader_src = wgsl_flash_attn;
-@@ -3284,6 +3341,19 @@
+@@ -3237,8 +3283,7 @@
+         const auto * v = context.src2;
+         const auto * m = context.src3;
+         key.apple_decode =
+-            context.vendor == "apple" && context.supports_subgroups &&
+-            context.min_subgroup_size == 32 && context.max_subgroup_size == 32 &&
++            context.apple_wave32 &&
+             a.q_type == GGML_TYPE_F32 && a.dst_type == GGML_TYPE_F32 &&
+             a.k_type == GGML_TYPE_F16 && a.v_type == GGML_TYPE_F16 && a.k_direct && a.v_direct &&
+             a.head_dim_qk == 128 && a.head_dim_v == 128 && k->ne[0] == 128 &&
+@@ -3284,6 +3329,19 @@
          defines.push_back(std::string("D_SPLIT=") + std::to_string(d_split));
          variant += "_dsplit" + std::to_string(d_split);
  
 +        // A single 32-lane subgroup covers the head in contiguous vec4 columns.
-+        if (ggml_webgpu_is_turing_wave32(context) && key.common.has_mask &&
++        if (context.nvidia_wave32 && key.common.has_mask &&
 +            key.common.v_direct && key.common.v_type == GGML_TYPE_F16 && !kv_overlap && d_split == 4 &&
 +            decisions.kv_tile == 32 && key.common.head_dim_v == decisions.wg_size * 4) {
 +            defines.push_back("TURING_PV");
@@ -223,18 +249,18 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
          auto            pipeline_decisions = std::make_shared<ggml_webgpu_flash_attn_vec_decisions>(decisions);
          webgpu_pipeline pipeline =
              ggml_webgpu_create_pipeline(device, preprocessor.preprocess(wgsl_flash_attn_vec_split, defines), variant);
-@@ -3309,6 +3379,10 @@
+@@ -3309,6 +3367,10 @@
          uint32_t wg_size = 1;
          while ((wg_size << 1) <= context.max_wg_size) {
              wg_size <<= 1;
 +        }
 +        // One workgroup classifies one KV tile. Extra lanes just lengthen the serial min/max scan.
-+        if (ggml_webgpu_is_turing_wave32(context) && kv_tile == 32) {
++        if (context.nvidia_wave32 && kv_tile == 32) {
 +            wg_size = std::min(wg_size, kv_tile);
          }
          defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
          variant += std::string("_wg") + std::to_string(wg_size);
-@@ -3347,8 +3421,17 @@
+@@ -3347,8 +3409,17 @@
          defines.push_back(std::string("HEAD_DIM_V=") + std::to_string(key.head_dim_v));
          variant += std::string("_hsv") + std::to_string(key.head_dim_v);
  
@@ -242,7 +268,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
 -        variant += std::string("_wg") + std::to_string(context.max_wg_size);
 +        // Keep the original split width in the cache key. When 32 groups
 +        // contributed, four subgroups can reduce eight vec4 outputs each.
-+        const bool striped = ggml_webgpu_is_turing_wave32(context) && key.dst_type == GGML_TYPE_F32 &&
++        const bool striped = context.nvidia_wave32 && key.dst_type == GGML_TYPE_F32 &&
 +                             key.head_dim_v == 4 * 32 && key.wg_size == 32 * 32;
 +        const uint32_t wg_size = striped ? 4 * 32 : key.wg_size;
 +        defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
@@ -257,19 +283,30 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
 diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 --- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 +++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp
-@@ -1708,8 +1708,9 @@
+@@ -221,6 +221,8 @@
+     uint32_t       max_inflight_batches      = UINT32_MAX;
+ 
+     webgpu_capabilities  capabilities;
++    bool                 nvidia_wave32 = false;
++    bool                 apple_wave32  = false;
+     // Shared buffer to move data from device to host
+     wgpu::Buffer         get_tensor_staging_buf;
+     // Global mutex for get_tensor
+@@ -1708,8 +1710,11 @@
      shader_lib_ctx.max_subgroup_size              = ctx->global_ctx->capabilities.max_subgroup_size;
      shader_lib_ctx.supports_dot_product           = ctx->global_ctx->capabilities.supports_dot_product;
      shader_lib_ctx.vendor                         = ctx->global_ctx->vendor;
 -
 -    webgpu_pipeline pipeline  = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, false);
 +    shader_lib_ctx.architecture                   = ctx->global_ctx->architecture;
++    shader_lib_ctx.nvidia_wave32                  = ctx->global_ctx->nvidia_wave32;
++    shader_lib_ctx.apple_wave32                   = ctx->global_ctx->apple_wave32;
 +
 +    webgpu_pipeline pipeline  = ctx->shader_lib->get_mul_mat_vec_pipeline(shader_lib_ctx, false, true);
      auto *          decisions = static_cast<ggml_webgpu_mul_mat_vec_shader_decisions *>(pipeline.context.get());
  
      const uint32_t        m      = (uint32_t) dst->ne[0];
-@@ -1752,18 +1753,24 @@
+@@ -1752,18 +1757,24 @@
                                               ggml_tensor *    src0,
                                               ggml_tensor *    src1,
                                               ggml_tensor *    dst) {
@@ -288,7 +325,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src
 -        ggml_webgpu_append_mmvq_columns(ctx, src0, src1, dst, 4, batches, 0, dispatches);
 +        const auto & global = *ctx->global_ctx;
 +        // At 16 values per lane, at most 512 values already fit in a single wave.
-+        const bool wide = ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities) &&
++        const bool wide = global.nvidia_wave32 &&
 +                          (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
 +                          src0->ne[0] > 32 * 16 && dst->ne[0] % 4 == 0;
 +        const uint32_t columns = wide ? std::min<uint32_t>(16, (uint32_t) dst->ne[1]) : 4;
@@ -301,15 +338,17 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src
          }
          return ggml_backend_webgpu_build_multi(ctx, dispatches);
      }
-@@ -1790,6 +1797,7 @@
+@@ -1790,6 +1801,9 @@
      shader_lib_ctx.max_subgroup_size        = ctx->global_ctx->capabilities.max_subgroup_size;
      shader_lib_ctx.supports_dot_product     = ctx->global_ctx->capabilities.supports_dot_product;
      shader_lib_ctx.vendor                   = ctx->global_ctx->vendor;
 +    shader_lib_ctx.architecture             = ctx->global_ctx->architecture;
++    shader_lib_ctx.nvidia_wave32            = ctx->global_ctx->nvidia_wave32;
++    shader_lib_ctx.apple_wave32             = ctx->global_ctx->apple_wave32;
  
      // Get or create pipeline
      webgpu_pipeline                   pipeline;
-@@ -1801,10 +1809,10 @@
+@@ -1801,10 +1815,10 @@
              ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
          }
          // The binding's base and all column/batch strides must address complete vec4<f32> values.
@@ -322,17 +361,65 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/llama.cpp/ggml/src
      } else {
          // The register-tiled kernel dispatches its entire workgroup along x.
          const auto & limits = ctx->global_ctx->capabilities.limits;
-@@ -2849,7 +2857,9 @@
+@@ -2166,6 +2180,8 @@
+     op.shader_lib_ctx.max_subgroup_size        = ctx->global_ctx->capabilities.max_subgroup_size;
+     op.shader_lib_ctx.vendor                   = ctx->global_ctx->vendor;
+     op.shader_lib_ctx.architecture             = ctx->global_ctx->architecture;
++    op.shader_lib_ctx.nvidia_wave32            = ctx->global_ctx->nvidia_wave32;
++    op.shader_lib_ctx.apple_wave32             = ctx->global_ctx->apple_wave32;
+ 
+     op.has_mask   = mask != nullptr;
+     op.has_sinks  = sinks != nullptr;
+@@ -2830,8 +2846,7 @@
+     uint32_t apple_wg_size = 0;
+     const auto & caps      = ctx->global_ctx->capabilities;
+     const auto width       = rn_src->ne[0];
+-    if (ctx->global_ctx->vendor == "apple" && caps.supports_subgroups &&
+-        caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32 && !src_overlap &&
++    if (ctx->global_ctx->apple_wave32 && !src_overlap &&
+         (width == 128 || width == 1536) && dst->ne[0] == width && mul_src->ne[0] == width &&
+         mul_src->ne[1] == 1 && mul_src->ne[2] == 1 && mul_src->ne[3] == 1 &&
+         !ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, mul_src, dst) &&
+@@ -2849,7 +2864,9 @@
              apple_wg_size = threads;
          }
      }
 -    webgpu_pipeline pipeline = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap, apple_wg_size);
 +    const auto & global        = *ctx->global_ctx;
-+    const bool   turing_wave32 = ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities);
++    const bool   turing_wave32 = global.nvidia_wave32;
 +    webgpu_pipeline pipeline = ctx->shader_lib->get_rms_norm_mul_pipeline(shader_lib_ctx, src_overlap, turing_wave32, apple_wg_size);
      auto *          decisions   = static_cast<ggml_webgpu_rms_norm_mul_shader_decisions *>(pipeline.context.get());
  
      if (decisions->src_overlap) {
+@@ -4449,6 +4466,8 @@
+                if (v === 'intel-arc') return 2;
+                if (v === 'no-f16') return 3;
+                if (v === 'reject-max-limits') return 4;
++               if (v === 'nvidia-wave32-off') return 5;
++               if (v === 'apple-wave32-off') return 6;
+                return 0;
+            });
+ #else
+@@ -5075,6 +5094,19 @@
+         ctx->webgpu_global_ctx->queue  = nullptr;
+         return;
+     }
++
++    // Decide once per device, after the granted limits and correctness probe (including cache hits).
++    // The control profile can only disable this path. Never override adapter identity or subgroup size.
++    auto & wave_device = *ctx->webgpu_global_ctx;
++    const auto & wave_caps = wave_device.capabilities;
++    wave_device.nvidia_wave32 = debug_profile != 5 && wave_device.vendor == "nvidia" &&
++                                wave_caps.supports_subgroups && wave_caps.min_subgroup_size == 32 &&
++                                wave_caps.max_subgroup_size == 32;
++    wave_device.apple_wave32 = debug_profile != 6 && wave_device.vendor == "apple" &&
++                               wave_caps.supports_subgroups && wave_caps.min_subgroup_size == 32 &&
++                               wave_caps.max_subgroup_size == 32;
++    GGML_LOG_INFO("ggml_webgpu: apple_wave32=%s\n", wave_device.apple_wave32 ? "on" : "off");
++    GGML_LOG_INFO("ggml_webgpu: nvidia_wave32=%s\n", wave_device.nvidia_wave32 ? "on" : "off");
+ 
+     ggml_webgpu_init_memset_pipeline(ctx->webgpu_global_ctx);
+     ggml_webgpu_create_buffer(ctx->webgpu_global_ctx->device, ctx->webgpu_global_ctx->memset_params_buf,
 diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
 --- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
 +++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl

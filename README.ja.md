@@ -1,3 +1,7 @@
+> **このブランチは NVIDIA・Apple Silicon 向けの WebGPU 検証版です。**
+> RTX 30 系以降や M2 以降の実機で、専用演算のオフと自動判定を比較できます。
+> [ビルド方法・比較手順・結果の報告例](bench/wave32/README.md)
+
 <div align="center">
   <img src="public/icon/128.png" width="88" alt="Sakutto のアイコン">
   <h1>Sakutto</h1>

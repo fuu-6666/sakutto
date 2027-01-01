@@ -47,8 +47,18 @@ const PATCH_MARKERS: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp',
-    'ggml_webgpu_is_turing_wave32(context)',
+    'key.use_mmvq && context.nvidia_wave32',
   ],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp',
+    'wave_device.nvidia_wave32 = debug_profile != 5 && wave_device.vendor == "nvidia"',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: nvidia_wave32=%s'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp',
+    'wave_device.apple_wave32 = debug_profile != 6 && wave_device.vendor == "apple"',
+  ],
+  ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: apple_wave32=%s'],
   [
     'llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp',
     '(key.apple_serial_groups || key.turing_mmvq) ? 32u : wg_size',

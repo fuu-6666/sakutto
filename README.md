@@ -1,3 +1,7 @@
+> **This branch tests WebGPU on NVIDIA and Apple Silicon.**
+> Compare vendor-specific kernels on an RTX 30 series or newer GPU, or a Mac with M2 or later.
+> [Build, test and report results · 日本語の検証手順](bench/wave32/README.md)
+
 <div align="center">
   <img src="public/icon/128.png" width="88" alt="Sakutto icon">
   <h1>Sakutto</h1>

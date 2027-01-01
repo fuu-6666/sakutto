@@ -184,6 +184,41 @@ describe('gpu diagnostic', () => {
     expect(formatGpuDiagnostic(merged)).toContain('deviceStage: capped-limits optional-features');
   });
 
+  it('reports the real device decision without inferring a kernel from the GPU name', () => {
+    const adapter = { ...amdLike, vendor: 'nvidia', architecture: 'ampere', subgroupMaxSize: 32 };
+    const probe =
+      'ggml_webgpu: correctness probe: ok vendor=nvidia subgroups=true subgroup_size=32 add=136 ms=8.1';
+    expect(parseWebGpuLog(probe).nvidiaWave32).toBeNull();
+    const on = mergeGpuDiagnostic(adapter, null, [probe, 'ggml_webgpu: nvidia_wave32=on']);
+    expect(on.correctnessProbe).toBe('ok');
+    expect(isGpuDiagnostic(on)).toBe(true);
+    expect(formatGpuDiagnostic(on)).toContain('nvidiaWave32: true');
+    expect(mergeGpuDiagnostic(on, null, []).nvidiaWave32).toBeNull();
+    expect(isGpuDiagnostic({ ...on, nvidiaWave32: 'true' })).toBe(false);
+    expect(isWebGpuDebugProfile('nvidia-wave32-off')).toBe(true);
+    expect(isWebGpuDebugProfile('nvidia-wave32-on')).toBe(false);
+    const off = mergeGpuDiagnostic(adapter, null, [probe, 'ggml_webgpu: nvidia_wave32=off']);
+    expect(formatGpuDiagnostic(off)).toContain('nvidiaWave32: false');
+    expect(
+      parseWebGpuLog(['ggml_webgpu: nvidia_wave32=on', 'ggml_webgpu: correctness probe failed'])
+        .nvidiaWave32,
+    ).toBeNull();
+  });
+
+  it('reads Apple and NVIDIA decisions independently, including a cached successful probe', () => {
+    const apple = mergeGpuDiagnostic({ ...amdLike, vendor: 'apple' }, null, [
+      'ggml_webgpu: apple_wave32=on',
+      'ggml_webgpu: nvidia_wave32=off',
+    ]);
+    expect(apple.appleWave32).toBe(true);
+    expect(apple.nvidiaWave32).toBe(false);
+    expect(formatGpuDiagnostic(apple)).toContain('appleWave32: true');
+    expect(mergeGpuDiagnostic(apple, null, []).appleWave32).toBeNull();
+    expect(isGpuDiagnostic({ ...apple, appleWave32: 'true' })).toBe(false);
+    expect(isWebGpuDebugProfile('apple-wave32-off')).toBe(true);
+    expect(isWebGpuDebugProfile('apple-wave32-on')).toBe(false);
+  });
+
   it('reads the correctness probe and its cost from the wasm log', () => {
     const parsed = parseWebGpuLog([
       'ggml_webgpu: correctness probe: ok subgroups=true subgroup_size=32 add=136 ms=12.4',

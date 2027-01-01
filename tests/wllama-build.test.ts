@@ -481,7 +481,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     );
   });
 
-  describe('NVIDIA Turing wave32', () => {
+  describe('NVIDIA and Apple fixed wave32', () => {
     const patch = readFileSync(
       new URL('../scripts/wllama/patches/0052-webgpu-turing.patch', import.meta.url),
       'utf8',
@@ -490,14 +490,38 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       .filter((line) => !line.startsWith('-'))
       .join('\n');
 
-    it('keeps the direct V reduction on masked f16 Turing wave32 heads', () => {
-      expect(patch).toContain(
-        'vendor == "nvidia" && architecture == "turing" && caps.supports_subgroups',
+    it('gates all specializations on the probed device, with a disable-only control', () => {
+      const assignment = patch.match(/wave_device\.nvidia_wave32 = ([^;]+);/u)?.[1];
+      expect(assignment?.replace(/\s*\+\s+/gu, ' ')).toBe(
+        'debug_profile != 5 && wave_device.vendor == "nvidia" && wave_caps.supports_subgroups && wave_caps.min_subgroup_size == 32 && wave_caps.max_subgroup_size == 32',
       );
-      expect(patch).toContain('caps.min_subgroup_size == 32 && caps.max_subgroup_size == 32');
-      expect(patch).toContain('ggml_webgpu_is_turing_wave32(context) && kv_tile == 32');
+      expect(patch).toContain("if (v === 'nvidia-wave32-off') return 5;");
+      expect(patch).toContain('ggml_webgpu: nvidia_wave32=%s');
+      expect(patch).not.toContain('architecture == "turing"');
+      expect(
+        patch.match(/shader_lib_ctx\.nvidia_wave32 += ctx->global_ctx->nvidia_wave32;/gu),
+      ).toHaveLength(3);
+      expect(patch).toContain('turing_wave32 = global.nvidia_wave32;');
+    });
+
+    it('switches Apple mat-vec, prefill, decode and RMS independently of NVIDIA', () => {
+      const assignment = patch.match(/wave_device\.apple_wave32 = ([^;]+);/u)?.[1];
+      expect(assignment?.replace(/\s*\+\s+/gu, ' ')).toBe(
+        'debug_profile != 6 && wave_device.vendor == "apple" && wave_caps.supports_subgroups && wave_caps.min_subgroup_size == 32 && wave_caps.max_subgroup_size == 32',
+      );
+      expect(patch).toContain("if (v === 'apple-wave32-off') return 6;");
+      expect(patch).toContain('ggml_webgpu: apple_wave32=%s');
+      expect(
+        patch.match(/shader_lib_ctx\.apple_wave32 += ctx->global_ctx->apple_wave32;/gu),
+      ).toHaveLength(3);
+      expect(patch.match(/context\.apple_wave32 &&/gu)).toHaveLength(3);
+      expect(patch).toContain('if (ctx->global_ctx->apple_wave32 && !src_overlap &&');
+    });
+
+    it('keeps the direct V reduction on masked f16 NVIDIA wave32 heads', () => {
+      expect(patch).toContain('context.nvidia_wave32 && kv_tile == 32');
       expect(patch).toContain('wg_size = std::min(wg_size, kv_tile)');
-      expect(patch).toContain('ggml_webgpu_is_turing_wave32(context) && key.common.has_mask');
+      expect(patch).toContain('context.nvidia_wave32 && key.common.has_mask');
       expect(patch).toContain('key.common.v_direct && key.common.v_type == GGML_TYPE_F16');
       expect(patch).toContain('!kv_overlap && d_split == 4');
       expect(patch).toContain(
@@ -507,7 +531,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       expect(patch).toContain('((accum[0] + accum[4]) + (accum[2] + accum[6]))');
       expect(patch).toContain('((accum[1] + accum[5]) + (accum[3] + accum[7]))');
       const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
-      expect(build).toContain('ggml_webgpu_is_turing_wave32(context)');
+      expect(build).toContain('key.use_mmvq && context.nvidia_wave32');
       expect(build).toContain('#ifdef TURING_PV');
       expect(patch).toContain('key.common.v_type == GGML_TYPE_F16 && !kv_overlap');
       expect(patch).toContain('key.common.head_dim_v == context.max_subgroup_size * 4');
@@ -519,7 +543,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
       expect(
         patch.match(/^\+ +shader_lib_ctx\.architecture += ctx->global_ctx->architecture;$/gm),
       ).toHaveLength(2);
-      expect(patch).toContain('key.use_mmvq && ggml_webgpu_is_turing_wave32(context)');
+      expect(patch).toContain('key.use_mmvq && context.nvidia_wave32');
       expect(patch).toContain('key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K');
       expect(patch).toContain('key.wg_size > 32 && key.wg_size <= 256 && key.wg_size % 32 == 0');
       expect(patch).toContain('key.num_cols >= 1 && key.num_cols <= 16');
@@ -565,9 +589,7 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     });
 
     it('batches eligible two-dimensional MMVQ inputs and keeps one tail', () => {
-      expect(patch).toContain(
-        'ggml_webgpu_is_turing_wave32(global.vendor, global.architecture, global.capabilities)',
-      );
+      expect(patch).toContain('const bool wide = global.nvidia_wave32 &&');
       expect(patch).toContain('src0->ne[0] > 32 * 16 && dst->ne[0] % 4 == 0');
       expect(patch).toContain('std::min<uint32_t>(16, (uint32_t) dst->ne[1]) : 4');
       expect(patch).toContain('columns, batches, 0, dispatches');
